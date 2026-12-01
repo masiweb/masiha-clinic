@@ -455,22 +455,37 @@ def _mark_visit_target(page,code,date,time_text,practitioner):
  return page.evaluate(r'''args=>{
   const map={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};
   const norm=s=>(s||'').replace(/[۰-۹٠-٩]/g,c=>map[c]||c).replace(/[\u200c]/g,'').replace(/\s+/g,' ').trim();
-  const code=norm(args.code),date=norm(args.date),time=norm(args.time),practitioner=norm(args.practitioner);
-  let candidates=[...document.querySelectorAll('button,[role="button"],md-card,li,article,div')].filter(el=>{
-   const r=el.getBoundingClientRect();if(r.width<120||r.height<20||r.height>700)return false;
-   const text=norm(el.innerText||el.textContent);
-   return (!code||text.includes(code))&&(!date||text.includes(date))&&(!time||text.includes(time));
-  });
-  if(practitioner&&candidates.length>1){const byPractitioner=candidates.filter(el=>norm(el.innerText||el.textContent).includes(practitioner));if(byPractitioner.length) candidates=byPractitioner;}
-  candidates.sort((a,b)=>{const x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return x.width*x.height-y.width*y.height;});
-  const target=candidates[0];if(!target)return null;
-  const tr=target.getBoundingClientRect(),area=tr.width*tr.height;
-  const ambiguous=candidates.slice(1).some(el=>{if(el.contains(target)||target.contains(el))return false;const r=el.getBoundingClientRect(),other=r.width*r.height;return Math.abs(other-area)<=Math.max(1,area*.12);});
-  if(ambiguous)return null;
-  document.querySelectorAll('[data-masiha-visit-target="1"]').forEach(e=>e.removeAttribute('data-masiha-visit-target'));
-  target.setAttribute('data-masiha-visit-target','1');
-  const r=target.getBoundingClientRect();return {text:(target.innerText||target.textContent||'').slice(0,400),width:Math.round(r.width),height:Math.round(r.height),matches:candidates.length};
-}''',{ 'code':code,'date':date,'time':time_text,'practitioner':practitioner})
+  const normDate=s=>{const t=norm(s);const m=t.match(/(1[345]\d{2})\s*[\/.-]\s*(\d{1,2})\s*[\/.-]\s*(\d{1,2})/);return m?`${m[1]}/${m[2].padStart(2,'0')}/${m[3].padStart(2,'0')}`:t;};
+  const code=norm(args.code),date=normDate(args.date),time=norm(args.time),practitioner=norm(args.practitioner);
+  const visible=el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&el.getClientRects().length>0;};
+  const nodes=[...document.querySelectorAll('body *')].filter(el=>visible(el)&&(!code||norm(el.innerText||el.textContent).includes(code))&&((el.children.length===0)||(norm(el.innerText||el.textContent).length<=100)));
+  const candidates=new Map();
+  for(const node of nodes){
+   let p=node;
+   for(let depth=0;depth<9&&p&&p!==document.body;depth++,p=p.parentElement){
+    if(!visible(p))continue;
+    const r=p.getBoundingClientRect();if(r.width<150||r.height<55||r.height>650)continue;
+    const t=norm(p.innerText||p.textContent);
+    if(code&&!t.includes(code))continue;
+    if(time&&!t.includes(time))continue;
+    if(practitioner&&!t.includes(practitioner))continue;
+    let dateFound=!date,outer=p;
+    if(date){for(let d=0;d<6&&outer&&outer!==document.body;d++,outer=outer.parentElement){if(normDate(outer.innerText||outer.textContent).includes(date)){dateFound=true;break;}const or=outer.getBoundingClientRect();if(or.height>760||or.width>window.innerWidth*1.1)break;}}
+    if(!dateFound)continue;
+    const area=r.width*r.height;
+    const old=candidates.get(p);
+    if(!old||area<old.area)candidates.set(p,{el:p,area,text:(p.innerText||p.textContent||'').slice(0,400),width:Math.round(r.width),height:Math.round(r.height)});
+    break;
+   }
+  }
+  let list=[...candidates.values()].sort((a,b)=>a.area-b.area);
+  list=list.filter(c=>!list.some(o=>o!==c&&c.el.contains(o.el)));
+  if(list.length!==1)return null;
+  const chosen=list[0];
+  document.querySelectorAll('[data-masiha-visit-target=\"1\"]').forEach(e=>e.removeAttribute('data-masiha-visit-target'));
+  chosen.el.setAttribute('data-masiha-visit-target','1');
+  return {text:chosen.text,width:chosen.width,height:chosen.height,matches:list.length,codeMatched:!!code,dateMatched:!!date};
+}''',{'code':code,'date':date,'time':time_text,'practitioner':practitioner})
 
 def _return_to_visit_list(page):
  back=page.locator('button:visible').filter(has_text=re.compile(r'بازگشت به تایم[\s‌]*لاین'))
