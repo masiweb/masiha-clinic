@@ -4,7 +4,7 @@ Read-only selectors observed in the clinic UI; no hidden APIs, stealth or CAPTCH
 Never log credentials, page text, URLs with session state, or patient data.
 """
 import json,sys,subprocess,time,os,fcntl,re,pathlib,shutil,signal,hashlib,uuid
-from urllib.parse import urlparse,urlsplit
+from urllib.parse import urlparse,urlsplit,urljoin
 from parser import record_from_dom
 from media import MediaError,media_identity_hash,media_source_key,normalize_jalali_date,normalized_media_url,sniff_image_mime
 from login_mode import password_form, PasswordModeError
@@ -361,12 +361,27 @@ def _main_image_url(page):
   a.sort((x,y)=>y.area-x.area);return a[0]?.src||'';
 }''')
 
-def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,storage,scope,event_no,appointment_code,source_date,index):
- try:url=normalized_media_url(raw_url,source_url)
+def _fetch_approved_media(page,raw_url,source_url):
+ try:current=normalized_media_url(raw_url,source_url)
  except MediaError as exc:raise Stop(exc.code)
- try:response=page.context.request.get(url,timeout=30000)
- except Exception:raise Stop('media_download_failed')
- if not response.ok:raise Stop('media_http_error')
+ for _ in range(6):
+  try:response=page.context.request.get(current,timeout=30000,max_redirects=0)
+  except Exception:raise Stop('media_download_failed')
+  if response.status in (301,302,303,307,308):
+   location=response.headers.get('location') or response.headers.get('Location')
+   if not location:raise Stop('media_redirect_missing_location')
+   try:current=normalized_media_url(urljoin(current,location),source_url)
+   except MediaError as exc:raise Stop('media_redirect_'+exc.code)
+   continue
+  try:normalized_media_url(response.url,source_url)
+  except MediaError as exc:raise Stop('media_final_origin_'+exc.code)
+  if not response.ok:raise Stop('media_http_error')
+  return response
+ raise Stop('media_redirect_limit')
+
+def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,storage,scope,event_no,appointment_code,source_date,index):
+ response=_fetch_approved_media(page,raw_url,source_url)
+ url=normalized_media_url(raw_url,source_url)
  data=response.body()
  if not data or len(data)>10*1024*1024:raise Stop('media_size_limit','space')
  try:mime=sniff_image_mime(data)
@@ -659,4 +674,15 @@ def main():
 if __name__=='__main__':
  os.umask(0o077)
  try:main()
- except Stop as
+ except Stop as e:
+  if RUN and e.status!='paused':bridge('stop',run_id=RUN,status=e.status,code=e.code)
+  print('Importer stopped: '+e.code)
+ except Exception as err:
+  import traceback
+  frames=[f for f in traceback.extract_tb(err.__traceback__) if f.filename.endswith('/worker.py') or f.filename.endswith('/parser.py')]
+  where=(';'.join(f.name+':'+str(f.lineno) for f in frames))[:160] or 'unknown'
+  print('Importer diagnostic: type='+type(err).__name__+' location='+where,flush=True)
+  if RUN:
+   try:bridge('stop',run_id=RUN,status='error',code='runtime_error')
+   except Exception:pass
+  print('Importer stopped: runtime_error');sys.exit(1)

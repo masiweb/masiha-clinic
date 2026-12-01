@@ -4,7 +4,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from worker import _mark_gallery_root, _mark_visit_target, _visit_section
+from worker import Stop, _fetch_approved_media, _mark_gallery_root, _mark_visit_target, _visit_section
 from playwright.sync_api import sync_playwright
 
 PIXEL = base64.b64encode(bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082")).decode()
@@ -51,4 +51,69 @@ def main():
             </div>
           </div>
           <div class="visit-row" style="display:flex;width:950px;height:250px;margin:12px">
-            <div class="date-column" s
+            <div class="date-column" style="width:120px">شنبه<br>1405/08/30</div>
+            <div class="visit-card" onclick="window.opened='49818612'" style="width:740px;height:220px;border:1px solid;padding:12px">
+              <div>حمیدرضا نجاتی</div><div>کد نوبت: 49818612</div><div>09:00</div>
+            </div>
+          </div>
+        ''')
+        target = _mark_visit_target(page, '50218124', '1405/09/04', '11:00', 'حمیدرضا نجاتی')
+        assert target is not None and '50218124' in target['text'], target
+        page.locator('[data-masiha-visit-target="1"]').click()
+        assert page.evaluate('window.opened') == '50218124'
+        target = _mark_visit_target(page, '49818612', '1405/08/30', '09:00', 'حمیدرضا نجاتی')
+        assert target is not None and '49818612' in target['text'], target
+        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is not None
+        assert _mark_visit_target(page, '', '1405/09/04', '11:00', '') is not None
+        page.set_content('''
+          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218124</div><div>11:00</div></div></div>
+          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218125</div><div>11:00</div></div></div>
+        ''')
+        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is None
+
+        class Response:
+            def __init__(self, status, url, headers=None):
+                self.status = status
+                self.url = url
+                self.headers = headers or {}
+                self.ok = 200 <= status < 300
+
+        class Request:
+            def __init__(self, responses):
+                self.responses = iter(responses)
+                self.calls = []
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return next(self.responses)
+
+        class Context:
+            def __init__(self, responses):
+                self.request = Request(responses)
+
+        class FakePage:
+            def __init__(self, responses):
+                self.context = Context(responses)
+
+        good = FakePage([
+            Response(302, 'https://app.boghrat.com/media/1', {'location': 'https://bucket.s3.amazonaws.com/image.jpg?sig=ok'}),
+            Response(200, 'https://bucket.s3.amazonaws.com/image.jpg?sig=ok')
+        ])
+        response = _fetch_approved_media(good, 'https://app.boghrat.com/media/1', 'https://app.boghrat.com/clinic')
+        assert response.status == 200 and len(good.context.request.calls) == 2
+        assert all(call[1].get('max_redirects') == 0 for call in good.context.request.calls)
+
+        bad = FakePage([
+            Response(302, 'https://app.boghrat.com/media/1', {'location': 'http://127.0.0.1/admin'})
+        ])
+        try:
+            _fetch_approved_media(bad, 'https://app.boghrat.com/media/1', 'https://app.boghrat.com/clinic')
+        except Stop as exc:
+            assert 'redirect' in exc.code
+        else:
+            raise AssertionError('unapproved redirect was followed')
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()
+    print("synthetic gallery and visit DOM tests: OK")
