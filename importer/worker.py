@@ -659,15 +659,4 @@ def main():
 if __name__=='__main__':
  os.umask(0o077)
  try:main()
- except Stop as e:
-  if RUN and e.status!='paused':bridge('stop',run_id=RUN,status=e.status,code=e.code)
-  print('Importer stopped: '+e.code)
- except Exception as err:
-  import traceback
-  frames=[f for f in traceback.extract_tb(err.__traceback__) if f.filename.endswith('/worker.py') or f.filename.endswith('/parser.py')]
-  where=(';'.join(f.name+':'+str(f.lineno) for f in frames))[:160] or 'unknown'
-  print('Importer diagnostic: type='+type(err).__name__+' location='+where,flush=True)
-  if RUN:
-   try:bridge('stop',run_id=RUN,status='error',code='runtime_error')
-   except Exception:pass
-  print('Importer stopped: runtime_error');sys.exit(1)
+ except Stop as

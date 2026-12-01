@@ -51,28 +51,4 @@ def main():
             </div>
           </div>
           <div class="visit-row" style="display:flex;width:950px;height:250px;margin:12px">
-            <div class="date-column" style="width:120px">شنبه<br>1405/08/30</div>
-            <div class="visit-card" onclick="window.opened='49818612'" style="width:740px;height:220px;border:1px solid;padding:12px">
-              <div>حمیدرضا نجاتی</div><div>کد نوبت: 49818612</div><div>09:00</div>
-            </div>
-          </div>
-        ''')
-        target = _mark_visit_target(page, '50218124', '1405/09/04', '11:00', 'حمیدرضا نجاتی')
-        assert target is not None and '50218124' in target['text'], target
-        page.locator('[data-masiha-visit-target="1"]').click()
-        assert page.evaluate('window.opened') == '50218124'
-        target = _mark_visit_target(page, '49818612', '1405/08/30', '09:00', 'حمیدرضا نجاتی')
-        assert target is not None and '49818612' in target['text'], target
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is not None
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', '') is not None
-        page.set_content('''
-          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218124</div><div>11:00</div></div></div>
-          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218125</div><div>11:00</div></div></div>
-        ''')
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is None
-        browser.close()
-
-
-if __name__ == "__main__":
-    main()
-    print("synthetic gallery and visit DOM tests: OK")
+            <div class="date-column" s
