@@ -35,6 +35,8 @@ function patientView():void{
  $paymentsBy=[];foreach($payments as $x)$paymentsBy[$x['record_id'].':'.$x['event_no']][]=$x;
  $allocationsBy=[];foreach($sourceAllocations as $x)$allocationsBy[(int)$x['transaction_id']][]=$x;
  $formsBy=[];foreach($formRows as $x){$k=(int)$x['submission_id'];$formsBy[$k]['name']=$x['title'];$formsBy[$k]['submitted_jalali']=$x['source_submitted_jalali'];if($x['label']!==null)$formsBy[$k]['fields'][]=['field_name'=>$x['label'],'field_value'=>$x['value_text'],'field_type'=>$x['field_type']];}
+ $mediaRows=q("SELECT m.record_id,m.source_scope,m.event_no,m.appointment_code,m.source_date_jalali,m.document_id,d.title,d.mime FROM import_media m JOIN import_records r ON r.id=m.record_id JOIN physio_patient_documents d ON d.id=m.document_id WHERE r.pid=? AND m.status='attached' ORDER BY m.source_date_jalali DESC,m.id DESC",[$pid])->fetchAll();
+ $mediaByEvent=[];$galleryMedia=[];$seenMedia=[];foreach($mediaRows as $m){$docId=(int)$m['document_id'];if($m['source_scope']==='appointment'){$code=MasihaOtp::digits((string)($m['appointment_code']??''));$identity=$code!==''?'c:'.$code:'n:'.(int)($m['event_no']??0);$k=(int)$m['record_id'].':'.$identity;if(!isset($seenMedia['a:'.$k.':'.$docId])){$mediaByEvent[$k][]=$m;$seenMedia['a:'.$k.':'.$docId]=true;}}elseif($m['source_scope']==='gallery'&&!isset($seenMedia['g:'.$docId])){$galleryMedia[]=$m;$seenMedia['g:'.$docId]=true;}}
  layout('patients',patientName($p),'پرونده شماره '.fa($pid).' · '.($p['phone_cell']?fa($p['phone_cell']):'شماره همراه ثبت نشده'));
  patientTherapistPanel($pid);
  if(allowed('appointments')){echo '<section class="panel patient-visit-labels"><h2>هشتگ‌های مراجعات</h2>';foreach(patientVisitHashtags($pid) as $tag)echo '<span class="badge visit-hashtag" data-hashtag-color="'.e($tag['color']).'">#'.e($tag['name']).'</span>';echo '</section>';}?>
@@ -133,7 +135,7 @@ function patientView():void{
  <section class="panel form-panel">
   <div class="panel-header"><h2>سوابق ویزیت و مراجعه</h2><span class="count"><?=fa(count($events))?></span></div>
   <div class="table-scroll"><table><thead><tr><th>تاریخ/ساعت</th><th>کد نوبت</th><th>درمانگر</th><th>نوع مراجعه</th><th>وضعیت</th><th>خدمات</th><th>کالا</th><?php if($financeAllowed):?><th>مالی</th><?php endif;?></tr></thead><tbody>
-  <?php foreach($events as $ev):$key=$ev['record_id'].':'.$ev['event_no'];?>
+  <?php foreach($events as $ev):$code=MasihaOtp::digits((string)($ev['appointment_code']??''));$key=$ev['record_id'].':'.$ev['event_no'];$mediaKey=$ev['record_id'].':'.($code!==''?'c:'.$code:'n:'.$ev['event_no']);?>
    <tr>
     <td><?=e($ev['date_jalali']?:'—')?> <?=e($ev['time_text']?:'')?><?php if($ev['registered_at_jalali']):?><br><small>ثبت نوبت: <?=e($ev['registered_at_jalali'])?><?=($ev['registration_method']?' · '.e($ev['registration_method']):'')?></small><?php endif;?></td>
     <td><?=fa($ev['appointment_code']?:'—')?></td>
@@ -154,9 +156,14 @@ function patientView():void{
     </td><?php endif;?>
    </tr>
    <?php if($ev['notes']):?><tr><td colspan="<?=$financeAllowed?8:7?>"><strong>توضیحات:</strong> <?=e($ev['notes'])?></td></tr><?php endif;?>
+   <?php if(!empty($mediaByEvent[$mediaKey])):?><tr><td colspan="<?=$financeAllowed?8:7?>"><strong>تصاویر و مدارک این نوبت:</strong> <?php foreach($mediaByEvent[$mediaKey] as $m):?><a class="text-link" href="/document?id=<?=(int)$m['document_id']?>"><?=e($m['title'])?></a> <small>(<?=e($m['source_date_jalali']?:'بدون تاریخ')?>)</small> · <?php endforeach;?></td></tr><?php endif;?>
   <?php endforeach;?>
   </tbody></table></div>
  </section>
+ <?php endif;?>
+
+ <?php if($galleryMedia):?>
+ <section class="panel form-panel"><div class="panel-header"><h2>گالری عکس‌های منتقل‌شده از بقراط</h2><span class="count"><?=fa(count($galleryMedia))?></span></div><div class="panel-body"><?php foreach($galleryMedia as $m):?><a class="document-row" href="/document?id=<?=(int)$m['document_id']?>"><?=icon('image')?><strong><?=e($m['title'])?></strong><small><?=e($m['source_date_jalali']?:'بدون تاریخ')?></small><span>مشاهده تصویر</span></a><?php endforeach;?></div></section>
  <?php endif;?>
 
  <?php if($formsBy):?>
@@ -171,7 +178,7 @@ function patientView():void{
  </div>
 
  <section class="panel"><div class="panel-header"><h2>نوبت‌ها و جلسات مسیحا</h2><a class="text-link" href="/appointment/new?pid=<?=$pid?>">ثبت نوبت <?=icon('plus')?></a></div><?php sessionTable(sessions('p.pid=?',[$pid]),false);?></section>
- <section class="panel" id="documents"><div class="panel-header"><h2>مدارک بیمار</h2><span class="muted">PDF، JPG یا PNG · تا ۱۰ مگابایت</span></div><div class="panel-body"><?php $docs=q('SELECT d.*,t.name type_name FROM physio_patient_documents d LEFT JOIN document_types t ON t.id=d.document_type_id WHERE d.pid=? ORDER BY d.id DESC',[$pid])->fetchAll();foreach($docs as $doc):?><a class="document-row" href="/document?id=<?=$doc['id']?>"><?=icon('file')?><strong><?=e($doc['title'])?></strong><small><?=e($doc['type_name']??'بدون دسته')?></small><span><?=jd($doc['created_at'])?></span><small>دریافت فایل</small></a><?php if(allowed('patients.edit'))echo '<a href="/document-classify?id='.(int)$doc['id'].'">دسته‌بندی</a>';endforeach;if(allowed('patients.edit')){formstart('document',true);?><input type="hidden" name="pid" value="<?=$pid?>"><div class="form-grid"><?php selectfield('document_type_id','نوع مدرک',['0'=>'بدون دسته']+options('document_types','active=1'),0);if(allowed('settings'))echo '<a href="/document-types">مدیریت انواع مدرک</a>';field('title','عنوان مدرک','','text','نامی کوتاه مانند «گزارش تصویربرداری زانو».',true);field('file','انتخاب فایل','','file','مدارک تنها در همین پرونده قابل دسترسی هستند.',true,false,'accept="application/pdf,image/jpeg,image/png"');?></div><?php formend('بارگذاری مدرک','/patients');}?></div></section>
+ <section class="panel" id="documents"><div class="panel-header"><h2>مدارک بیمار</h2><span class="muted">PDF، JPG، PNG یا WebP · تا ۱۰ مگابایت</span></div><div class="panel-body"><?php $docs=q('SELECT d.*,t.name type_name FROM physio_patient_documents d LEFT JOIN document_types t ON t.id=d.document_type_id WHERE d.pid=? ORDER BY d.id DESC',[$pid])->fetchAll();foreach($docs as $doc):?><a class="document-row" href="/document?id=<?=$doc['id']?>"><?=icon('file')?><strong><?=e($doc['title'])?></strong><small><?=e($doc['type_name']??'بدون دسته')?></small><span><?=jd($doc['created_at'])?></span><small>دریافت فایل</small></a><?php if(allowed('patients.edit'))echo '<a href="/document-classify?id='.(int)$doc['id'].'">دسته‌بندی</a>';endforeach;if(allowed('patients.edit')){formstart('document',true);?><input type="hidden" name="pid" value="<?=$pid?>"><div class="form-grid"><?php selectfield('document_type_id','نوع مدرک',['0'=>'بدون دسته']+options('document_types','active=1'),0);if(allowed('settings'))echo '<a href="/document-types">مدیریت انواع مدرک</a>';field('title','عنوان مدرک','','text','نامی کوتاه مانند «گزارش تصویربرداری زانو».',true);field('file','انتخاب فایل','','file','مدارک تنها در همین پرونده قابل دسترسی هستند.',true,false,'accept="application/pdf,image/jpeg,image/png"');?></div><?php formend('بارگذاری مدرک','/patients');}?></div></section>
  <?php endLayout();
 }
 

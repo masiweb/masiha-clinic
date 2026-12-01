@@ -3,9 +3,10 @@
 Read-only selectors observed in the clinic UI; no hidden APIs, stealth or CAPTCHA bypass.
 Never log credentials, page text, URLs with session state, or patient data.
 """
-import json,sys,subprocess,time,os,fcntl,re,pathlib,shutil,signal
-from urllib.parse import urlparse
+import json,sys,subprocess,time,os,fcntl,re,pathlib,shutil,signal,hashlib,uuid
+from urllib.parse import urlparse,urlsplit
 from parser import record_from_dom
+from media import MediaError,media_identity_hash,media_source_key,normalize_jalali_date,normalized_media_url,sniff_image_mime
 from login_mode import password_form, PasswordModeError
 BASE=pathlib.Path(__file__).resolve().parent
 class Stop(Exception):
@@ -270,6 +271,288 @@ def sign_in(page,c):
  raise Stop('reception_not_ready','blocked')
 
 
+def _media_scan_done(record_id,scope_key):
+ state=bridge('media_scan_state',run_id=RUN,record_id=record_id)
+ return any(x.get('scope_key')==scope_key and x.get('status')=='complete' for x in state.get('scans',[]))
+
+def _mark_scan(record_id,scope_key,scope,event_no,expected,found,saved,status='complete',error_code=''):
+ result=bridge('media_scan',run_id=RUN,record_id=record_id,scope_key=scope_key,source_scope=scope,event_no=event_no,expected_count=expected,found_count=found,saved_count=saved,status=status,error_code=error_code)
+ if not result.get('ok'):raise Stop('media_scan_save_failed')
+
+def _open_patient_file(page,row):
+ before_pages=len(page.context.pages)
+ more=row.locator('button[aria-label="more_vert"]')
+ if more.count()!=1 or not more.is_visible():raise Stop('record_menu_missing')
+ more.click()
+ option=page.locator('button[aria-label*="مشاهده پرونده"]:visible')
+ if option.count()!=1:
+  option=page.locator('button:visible').filter(has_text=re.compile('مشاهده پرونده'))
+ if option.count()!=1:raise Stop('record_file_action_missing')
+ option.click()
+ if len(page.context.pages)>before_pages:
+  for opened in page.context.pages[before_pages:]:
+   try:opened.close()
+   except Exception:pass
+  raise Stop('record_file_opened_new_page')
+ page.get_by_text(re.compile(r'عکس[\s‌]*ها')).first.wait_for(state='visible',timeout=20000)
+ if urlparse(page.url).hostname!='app.boghrat.com':raise Stop('record_popup_origin_changed','blocked')
+
+def _click_visible_tab(page,pattern,code):
+ rx=re.compile(pattern)
+ candidates=page.locator('button:visible, [role="tab"]:visible, md-tab-item:visible').filter(has_text=rx)
+ if candidates.count()==1:
+  candidates.first.click();page.wait_for_timeout(350);return
+ texts=page.get_by_text(rx)
+ visible=[]
+ for i in range(min(texts.count(),8)):
+  try:
+   if texts.nth(i).is_visible():visible.append(texts.nth(i))
+  except Exception:pass
+ if len(visible)!=1:raise Stop(code)
+ visible[0].click();page.wait_for_timeout(350)
+
+def _mark_gallery_root(page):
+ meta=page.evaluate(r'''() => {
+  const norm=s=>(s||'').replace(/[\s‌:：]/g,'');
+  const heads=[...document.querySelectorAll('button,[role="tab"],md-tab-item,span,div')].filter(e=>norm(e.innerText||e.textContent).includes('عکسها'));
+  let best=null,bestScore=-1,expected=0;
+  for(const h of heads){let p=h;for(let depth=0;depth<10&&p;depth++,p=p.parentElement){
+   const r=p.getBoundingClientRect();const imgs=[...p.querySelectorAll('img')].filter(i=>{const x=i.getBoundingClientRect();return x.width>0&&x.height>0;});
+   if(imgs.length&&r.width>=120&&r.width<=520&&r.right>=window.innerWidth*.55){
+    const box=h.parentElement||h;const digitMap={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};const labels=[...box.querySelectorAll('span,small,strong,b,div')].map(e=>(e.innerText||e.textContent||'').trim()).filter(t=>/^[0-9۰-۹٠-٩]+$/.test(t));const badge=labels.map(t=>Number(t.replace(/[۰-۹٠-٩]/g,c=>digitMap[c]||c))).find(n=>Number.isFinite(n)&&n>0);
+    const score=imgs.length*100-depth;if(score>bestScore){best=p;bestScore=score;expected=badge||imgs.length;}
+   }
+  }}
+  if(!best)return null;
+  document.querySelectorAll('[data-masiha-gallery-root="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-root'));
+  document.querySelectorAll('[data-masiha-gallery-scroll="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-scroll'));
+  best.setAttribute('data-masiha-gallery-root','1');
+  const nodes=[best,...best.querySelectorAll('*')];const sc=nodes.filter(e=>e.scrollHeight>e.clientHeight+25&&e.clientHeight>50).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0]||best;
+  sc.setAttribute('data-masiha-gallery-scroll','1');
+  return {images:best.querySelectorAll('img').length,expected,width:Math.round(best.getBoundingClientRect().width),scrollHeight:sc.scrollHeight,clientHeight:sc.clientHeight};
+}''')
+ if not meta:raise Stop('gallery_panel_not_found')
+ root=page.locator('[data-masiha-gallery-root="1"]')
+ if root.count()!=1:raise Stop('gallery_panel_ambiguous')
+ scroller=page.locator('[data-masiha-gallery-scroll="1"]')
+ if scroller.count()==1:
+  stable=0;last_count=-1
+  for _ in range(40):
+   stats=scroller.evaluate('''el=>{const before=el.scrollTop;el.scrollTop=Math.min(el.scrollHeight,before+Math.max(120,el.clientHeight*.8));return {top:el.scrollTop,height:el.scrollHeight,client:el.clientHeight};}''')
+   page.wait_for_timeout(150)
+   count=root.locator('img').count()
+   if count==last_count and stats['top']+stats['client']>=stats['height']-4:stable+=1
+   else:stable=0
+   last_count=count
+   if stable>=3:break
+  scroller.evaluate('(el)=>{el.scrollTop=0}')
+  page.wait_for_timeout(200)
+ images=root.locator('img').evaluate_all(r'''es=>es.map((img,i)=>{
+  const r=img.getBoundingClientRect();let p=img,date='';
+  for(let d=0;d<6&&p;d++,p=p.parentElement){const t=(p.innerText||p.textContent||'').replace(/\s+/g,' ');const m=t.match(/(?:1[34][0-9۰-۹٠-٩]{2})\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}/);if(m){date=m[0];break;}}
+  return {index:i,src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
+ }).filter(x=>x.boxW>0&&x.boxH>0)''')
+ return meta,images,root
+
+def _main_image_url(page):
+ return page.evaluate(r'''() => {
+  const root=document.querySelector('[data-masiha-gallery-root="1"]');
+  const a=[...document.querySelectorAll('img')].filter(i=>!root?.contains(i)).map(i=>{const r=i.getBoundingClientRect();return {src:i.currentSrc||i.src||'',w:r.width,h:r.height,nw:i.naturalWidth,nh:i.naturalHeight,area:r.width*r.height};}).filter(x=>x.src&&x.w>250&&x.h>150&&x.nw>0);
+  a.sort((x,y)=>y.area-x.area);return a[0]?.src||'';
+}''')
+
+def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,storage,scope,event_no,appointment_code,source_date,index):
+ try:url=normalized_media_url(raw_url,source_url)
+ except MediaError as exc:raise Stop(exc.code)
+ try:response=page.context.request.get(url,timeout=30000)
+ except Exception:raise Stop('media_download_failed')
+ if not response.ok:raise Stop('media_http_error')
+ data=response.body()
+ if not data or len(data)>10*1024*1024:raise Stop('media_size_limit','space')
+ try:mime=sniff_image_mime(data)
+ except MediaError as exc:raise Stop(exc.code)
+ sha=hashlib.sha256(data).hexdigest();date=normalize_jalali_date(source_date)
+ source_key=media_source_key(record_source_key,scope,event_no,date,sha,appointment_code)
+ try:identity=media_identity_hash(url,source_url)
+ except MediaError as exc:raise Stop(exc.code)
+ ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[mime]
+ original=urlsplit(url).path.rsplit('/',1)[-1] or f'image_{index+1}.{ext}'
+ temp_root=pathlib.Path(storage)/'importer'/'media'/'tmp';temp_root.mkdir(mode=0o700,parents=True,exist_ok=True)
+ temp=temp_root/(uuid.uuid4().hex+'.part')
+ try:
+  fd=os.open(str(temp),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+  with os.fdopen(fd,'wb') as f:f.write(data)
+  result=bridge('media_save',run_id=RUN,record_id=record_id,source_key=source_key,source_scope=scope,event_no=event_no,appointment_code=appointment_code,source_date_jalali=date,source_identity_hash=identity,original_name=original,content_sha256=sha,temp_path=str(temp))
+ except Stop:
+  try:temp.unlink(missing_ok=True)
+  except Exception:pass
+  raise
+ except Exception:
+  try:temp.unlink(missing_ok=True)
+  except Exception:pass
+  raise Stop('media_local_save_failed')
+ if not result.get('ok'):
+  if result.get('stop'):raise Stop('media_storage_limit','space')
+  raise Stop('media_archive_write_failed')
+ time.sleep(0.25)
+ return result
+
+def scan_gallery(page,record_id,record_source_key,source_url,storage):
+ if _media_scan_done(record_id,'gallery'):return {'skipped':True,'saved':0}
+ _click_visible_tab(page,r'عکس[\s‌]*ها','gallery_tab_missing')
+ meta,images,root=_mark_gallery_root(page)
+ expected=int(meta.get('expected') or len(images))
+ if expected<0 or expected>10000:raise Stop('gallery_count_invalid')
+ if expected!=len(images):
+  _mark_scan(record_id,'gallery','gallery',None,expected,len(images),0,'partial','gallery_count_mismatch')
+  raise Stop('gallery_count_mismatch')
+ saved=0
+ try:
+  for item in images:
+   raw=item.get('src','')
+   if not raw:raise Stop('gallery_image_source_missing')
+   thumb=root.locator('img').nth(int(item['index']))
+   try:
+    thumb.scroll_into_view_if_needed(timeout=8000);thumb.click(timeout=8000);page.wait_for_timeout(250)
+   except Exception:pass
+   url=_main_image_url(page) or raw
+   date=normalize_jalali_date(item.get('date',''))
+   _save_visible_image(page,url,record_id,record_source_key,source_url,storage,'gallery',None,'',date,int(item['index']))
+   saved+=1
+  _mark_scan(record_id,'gallery','gallery',None,expected,len(images),saved,'complete','')
+ except Stop as exc:
+  try:_mark_scan(record_id,'gallery','gallery',None,expected,len(images),saved,'partial',exc.code)
+  except Exception:pass
+  raise
+ return {'skipped':False,'saved':saved,'expected':expected}
+
+def _visit_section(page):
+ meta=page.evaluate(r'''() => {
+  const norm=s=>(s||'').replace(/[\s‌:：]/g,'');
+  const heads=[...document.querySelectorAll('h1,h2,h3,div,span,strong,p')].filter(e=>norm(e.innerText||e.textContent).includes('مدارکوفرمها'));
+  let best=null;
+  for(const h of heads){let p=h,nearest=null;for(let depth=0;depth<10&&p;depth++,p=p.parentElement){
+   const imgs=[...p.querySelectorAll('img')].filter(i=>{const r=i.getBoundingClientRect();return r.width>0&&r.height>0;});
+   const r=p.getBoundingClientRect();if(imgs.length&&r.width>=180&&r.width<=1300&&r.height>=80){nearest=p;break;}
+  }
+  if(nearest){best=nearest;let p=nearest;for(let d=0;d<4&&p;d++,p=p.parentElement){if(/کد\s*نوبت/.test(p.innerText||'')){best=p;break;}}break;}}
+  if(!best)return null;
+  document.querySelectorAll('[data-masiha-visit-root="1"]').forEach(e=>e.removeAttribute('data-masiha-visit-root'));
+  best.setAttribute('data-masiha-visit-root','1');
+  const text=best.innerText||'';
+  const codes=[...text.matchAll(/کد\s*نوبت\s*[:：]?\s*([0-9۰-۹٠-٩]+)/g)].map(m=>m[1]);
+  const dates=[...text.matchAll(/(1[34][0-9۰-۹٠-٩]{2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2})/g)].map(m=>m[1]);
+  return {images:best.querySelectorAll('img').length,code:codes[0]||'',date:dates[0]||''};
+}''')
+ if not meta:return None
+ root=page.locator('[data-masiha-visit-root="1"]')
+ if root.count()!=1:return None
+ images=root.locator('img').evaluate_all(r'''es=>es.map((img,i)=>{const r=img.getBoundingClientRect();return {index:i,src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};}).filter(x=>x.boxW>0&&x.boxH>0)''')
+ meta['images']=images
+ return meta,root
+
+def _mark_visit_target(page,code,date,time_text,practitioner):
+ return page.evaluate(r'''args=>{
+  const map={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};
+  const norm=s=>(s||'').replace(/[۰-۹٠-٩]/g,c=>map[c]||c).replace(/[\u200c]/g,'').replace(/\s+/g,' ').trim();
+  const code=norm(args.code),date=norm(args.date),time=norm(args.time),practitioner=norm(args.practitioner);
+  let candidates=[...document.querySelectorAll('button,[role="button"],md-card,li,article,div')].filter(el=>{
+   const r=el.getBoundingClientRect();if(r.width<120||r.height<20||r.height>700)return false;
+   const text=norm(el.innerText||el.textContent);
+   return (!code||text.includes(code))&&(!date||text.includes(date))&&(!time||text.includes(time));
+  });
+  if(practitioner&&candidates.length>1){const byPractitioner=candidates.filter(el=>norm(el.innerText||el.textContent).includes(practitioner));if(byPractitioner.length) candidates=byPractitioner;}
+  candidates.sort((a,b)=>{const x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return x.width*x.height-y.width*y.height;});
+  const target=candidates[0];if(!target)return null;
+  const tr=target.getBoundingClientRect(),area=tr.width*tr.height;
+  const ambiguous=candidates.slice(1).some(el=>{if(el.contains(target)||target.contains(el))return false;const r=el.getBoundingClientRect(),other=r.width*r.height;return Math.abs(other-area)<=Math.max(1,area*.12);});
+  if(ambiguous)return null;
+  document.querySelectorAll('[data-masiha-visit-target="1"]').forEach(e=>e.removeAttribute('data-masiha-visit-target'));
+  target.setAttribute('data-masiha-visit-target','1');
+  const r=target.getBoundingClientRect();return {text:(target.innerText||target.textContent||'').slice(0,400),width:Math.round(r.width),height:Math.round(r.height),matches:candidates.length};
+}''',{ 'code':code,'date':date,'time':time_text,'practitioner':practitioner})
+
+def _return_to_visit_list(page):
+ back=page.locator('button:visible').filter(has_text=re.compile(r'بازگشت به تایم[\s‌]*لاین'))
+ if back.count()==1:
+  back.first.click();page.wait_for_timeout(350);return
+ page.keyboard.press('Escape');page.wait_for_timeout(350)
+
+def scan_visit_images(page,record_id,record_source_key,source_url,storage,events):
+ _return_to_visit_list(page)
+ _click_visible_tab(page,r'نوبت[\s‌]*ها','visits_tab_missing')
+ visit_tabs=page.locator('button:visible, [role="tab"]:visible, md-tab-item:visible').filter(has_text=re.compile(r'نوبت[\s‌]*ها'))
+ expected_visits=0
+ if visit_tabs.count()==1:
+  tab_text=visit_tabs.first.inner_text()
+  digits=re.findall(r'[0-9۰-۹٠-٩]+',tab_text)
+  if digits:
+   expected_visits=int(digits[-1].translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789')))
+ if len(events)<expected_visits:raise Stop('visit_history_count_mismatch')
+ if not events:return {'skipped':False,'saved':0,'visits':0}
+ total_saved=0;scanned=0
+ for event_no,event in enumerate(events):
+  code=str(event.get('appointment_code') or '').translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789')).strip()
+  date=normalize_jalali_date(str(event.get('date_jalali') or ''))
+  identity=code or (date+' '+str(event.get('time') or '').strip()) or str(event_no)
+  scope_key='appointment:'+hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32]
+  if _media_scan_done(record_id,scope_key):scanned+=1;continue
+  if not code and not date:raise Stop('visit_event_without_key')
+  before_pages=len(page.context.pages)
+  target_meta=_mark_visit_target(page,code,date,str(event.get('time') or '').strip(),str(event.get('practitioner') or '').strip())
+  if not target_meta:raise Stop('visit_entry_ambiguous')
+  target=page.locator('[data-masiha-visit-target="1"]')
+  before_text=page.locator('body').inner_text()
+  try:target.click(timeout=8000)
+  except Exception:
+   child=target.locator('button:visible,[role="button"]:visible')
+   if child.count()!=1:raise Stop('visit_entry_not_clickable')
+   child.first.click(timeout=8000)
+  page.wait_for_timeout(450)
+  after_text=page.locator('body').inner_text()
+  if after_text==before_text:raise Stop('visit_open_no_change')
+  if len(page.context.pages)>before_pages:
+   for opened in page.context.pages[before_pages:]:
+    try:opened.close()
+    except Exception:pass
+   raise Stop('visit_opened_new_page')
+  try:
+   found=_visit_section(page)
+   if found is None:
+    body=page.locator('body').inner_text()
+    normalized_body=body.translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789'))
+    if code and code not in normalized_body:raise Stop('visit_detail_not_opened')
+    _mark_scan(record_id,scope_key,'appointment',event_no,0,0,0,'complete','')
+    scanned+=1;_return_to_visit_list(page);_click_visible_tab(page,r'نوبت[\s‌]*ها','visits_tab_missing');continue
+   meta,root=found;images=meta['images'];saved=0
+   observed_code=str(meta.get('code') or '').translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789')).strip()
+   if observed_code and code and observed_code!=code:raise Stop('visit_code_mismatch')
+   for item in images:
+    raw=item.get('src','')
+    if not raw:raise Stop('visit_image_source_missing')
+    image_date=normalize_jalali_date(meta.get('date') or date)
+    _save_visible_image(page,raw,record_id,record_source_key,source_url,storage,'appointment',event_no,code,image_date,int(item['index']))
+    saved+=1
+   _mark_scan(record_id,scope_key,'appointment',event_no,len(images),len(images),saved,'complete','')
+   total_saved+=saved;scanned+=1
+  except Stop as exc:
+   try:_mark_scan(record_id,scope_key,'appointment',event_no,0,0,0,'partial',exc.code)
+   except Exception:pass
+   raise
+  _return_to_visit_list(page)
+  _click_visible_tab(page,r'نوبت[\s‌]*ها','visits_tab_missing')
+ return {'skipped':False,'saved':total_saved,'visits':scanned}
+
+def close_patient_file(page):
+ def visible_gallery():
+  loc=page.get_by_text(re.compile(r'عکس[\s‌]*ها'))
+  return any(loc.nth(i).is_visible() for i in range(min(loc.count(),8)))
+ page.keyboard.press('Escape');page.wait_for_timeout(250)
+ if visible_gallery():
+  close=page.locator('button[aria-label="close"]:visible,button[aria-label="Close"]:visible,button[aria-label*="بستن"]:visible')
+  if close.count()==1:close.click();page.wait_for_timeout(250)
+ if visible_gallery():raise Stop('record_file_close_failed')
+
 RUN=0
 
 def main():
@@ -340,9 +623,18 @@ def main():
     record=record_from_dom(cells,personal,history,links,number,index,c['source_url'],forms=forms)
     # Nested history pagination is deliberately reported partial until reviewed.
     if p.locator('li[role="button"]').count():record['complete']=False;record['limitations'].append('history_pagination_requires_review')
-    result=bridge('save',run_id=RUN,record=record,next_page=number,next_row=index+1)
+    result=bridge('save',run_id=RUN,record=record,next_page=number,next_row=index,media_retry=True)
     if not result.get('ok'):return
+    record_id=int(result.get('record_id') or 0)
+    if record_id<=0:raise Stop('record_id_missing')
     p.locator('.mt-panel-close').click()
+    row=patient_rows(page).nth(index)
+    _open_patient_file(page,row)
+    scan_gallery(page,record_id,record['source_key'],c['source_url'],storage)
+    events=(record.get('history_summary') or {}).get('events') or []
+    scan_visit_images(page,record_id,record['source_key'],c['source_url'],storage,events)
+    close_patient_file(page)
+    bridge('cursor',run_id=RUN,page=number,row=index+1)
     # Advancing a page is a separate checkpoint, safe to repeat after a crash.
     if index+1>=patient_rows(page).count():
      nxt=page.locator('li[role="button"]:visible').filter(has_text='keyboard_arrow_left')

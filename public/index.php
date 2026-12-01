@@ -9,8 +9,8 @@ if($path==='/health'){header('Content-Type: application/json');echo json_encode(
 if($path==='/document'){
  $doc=q('SELECT * FROM physio_patient_documents WHERE id=?',[(int)($_GET['id']??0)])->fetch();if(!$doc){http_response_code(404);exit;}
  if(!(user()&&patientAllowed($doc['pid']))&&(!isset($_SESSION['pid'])||(int)$_SESSION['pid']!==(int)$doc['pid']||!q("SELECT pid FROM patients WHERE pid=? AND active=1 AND allow_patient_portal='YES'",[$_SESSION['pid']])->fetchColumn())){http_response_code(403);exit;}
- $f=$config['storage'].'/documents/'.basename($doc['storage_name']);if(!is_file($f)){http_response_code(404);exit;}
- header('Content-Type: '.$doc['mime']);header('Content-Disposition: attachment; filename="document-'.(int)$doc['id'].'.'.(['application/pdf'=>'pdf','image/png'=>'png','image/jpeg'=>'jpg'][$doc['mime']]??'bin').'"');header('Content-Length: '.filesize($f));readfile($f);exit;
+ $area=(string)($doc['storage_area']??'documents');$dir=$area==='boghrat-import'?$config['storage'].'/importer/media/attached':$config['storage'].'/documents';$f=$dir.'/'.basename($doc['storage_name']);if(!is_file($f)){http_response_code(404);exit;}
+ header('Content-Type: '.$doc['mime']);header('Content-Disposition: attachment; filename="document-'.(int)$doc['id'].'.'.(['application/pdf'=>'pdf','image/png'=>'png','image/jpeg'=>'jpg','image/webp'=>'webp'][$doc['mime']]??'bin').'"');header('Content-Length: '.filesize($f));readfile($f);exit;
 }
 function renderPage(string $path):void {
  if($path!=='/login'&&!user())go('/login');if(user())guardPage($path);
