@@ -14,7 +14,8 @@ function patientReportList(array $f):array {
  if($f['search']!==''){$where[]="(CONCAT(p.fname,' ',p.lname) LIKE ? OR CAST(p.pid AS CHAR)=? OR (".patientScope('p','contact')." AND p.phone_cell LIKE ?))";array_push($args,'%'.$f['search'].'%',$f['search'],'%'.$f['search'].'%');}
  $native="EXISTS(SELECT 1 FROM physio_episodes e JOIN physio_sessions s ON s.episode_id=e.id WHERE e.pid=p.pid AND s.starts_at>=? AND s.starts_at<DATE_ADD(?,INTERVAL 1 DAY)".($f['mode']==='services'?" AND (s.status='done' OR EXISTS(SELECT 1 FROM visit_workflows fw WHERE fw.session_id=s.id AND fw.treatment_finished_at IS NOT NULL) OR EXISTS(SELECT 1 FROM inventory_movements gm WHERE gm.session_id=s.id AND gm.quantity_delta<0 AND gm.reversal_of IS NULL))":'').')';
  $import="EXISTS(SELECT 1 FROM import_records r JOIN import_patient_events v ON v.record_id=r.id WHERE r.pid=p.pid AND v.event_date>=? AND v.event_date<=?".($f['mode']==='services'?" AND (COALESCE(v.service_cost_toman,0)<>0 OR COALESCE(v.goods_cost_toman,0)<>0 OR v.services IS NOT NULL OR v.goods IS NOT NULL)":'').')';
- $where[]="($native OR $import)";array_push($args,$f['from'],$f['to'],$f['from'],$f['to']);
+ $ledgerDiscount="EXISTS(SELECT 1 FROM patient_account_ledger l WHERE l.pid=p.pid AND l.voided=0 AND l.entry_type='discount' AND l.entry_date>=? AND l.entry_date<=?)";
+ $where[]="($native OR $import OR $ledgerDiscount)";array_push($args,$f['from'],$f['to'],$f['from'],$f['to'],$f['from'],$f['to']);
  $criteria=implode(' AND ',$where);
  $total=(int)q("SELECT COUNT(*) FROM patients p WHERE $criteria",$args)->fetchColumn();
  $pages=max(1,(int)ceil($total/50));$page=min((int)$f['page'],$pages);
@@ -48,12 +49,13 @@ function patientReportDetails(array $f):array {
  $goods=q('SELECT m.session_id,m.occurred_on,m.quantity_delta,m.total_toman,m.appointment_code,i.name,i.unit FROM inventory_movements m JOIN inventory_items i ON i.id=m.item_id WHERE m.pid=? AND m.occurred_on>=? AND m.occurred_on<=? AND m.quantity_delta<0 AND m.reversal_of IS NULL ORDER BY m.occurred_on,m.id LIMIT 501',[$pid,$f['from'],$f['to']])->fetchAll();
  if(count($goods)>500)throw new DomainException('تعداد کالاها زیاد است. بازه را کوتاه کنید.');
  $bySession=[];$unlinked=[];foreach($goods as $g){if($g['session_id'])$bySession[(int)$g['session_id']][]=$g;else $unlinked[]=$g;}
- $history=q('SELECT v.event_date,v.appointment_code,v.practitioner,v.status,v.services,v.goods,v.service_cost_toman,v.goods_cost_toman,v.discounts_toman,v.payments_toman,v.charge_total_toman FROM import_patient_events v JOIN import_records r ON r.id=v.record_id WHERE r.pid=? AND v.event_date>=? AND v.event_date<=?'.
+ $history=q('SELECT v.event_date,v.appointment_code,v.practitioner,v.status,v.services,v.goods,v.service_cost_toman,v.goods_cost_toman,v.discounts_toman,v.payments_toman,v.charge_total_toman FROM import_patient_events v JOIN import_records r ON r.id=v.record_id WHERE r.pid=? AND NOT EXISTS (SELECT 1 FROM boghrat_appointment_identity m
+   WHERE m.record_id=r.id AND m.appointment_code=v.appointment_code AND m.source_date=v.event_date) AND v.event_date>=? AND v.event_date<=?'.
   ($f['mode']==='services'?" AND (COALESCE(v.service_cost_toman,0)<>0 OR COALESCE(v.goods_cost_toman,0)<>0 OR v.services IS NOT NULL OR v.goods IS NOT NULL)":'').'
   ORDER BY v.event_date,v.event_no LIMIT 1001',[$pid,$f['from'],$f['to']])->fetchAll();
  if(count($history)>1000)throw new DomainException('سوابق انتقالی زیاد است. بازه را کوتاه کنید.');
  $payments=q('SELECT x.created_at,x.amount_toman,x.episode_id,x.reference FROM physio_payments x JOIN physio_episodes e ON e.id=x.episode_id WHERE e.pid=? AND x.voided=0 AND x.created_at>=? AND x.created_at<DATE_ADD(?,INTERVAL 1 DAY) ORDER BY x.created_at,x.id',[$pid,$f['from'],$f['to']])->fetchAll();
- $importPays=q("SELECT x.tx_date,x.amount_toman,x.method,x.appointment_code FROM import_financial_transactions x JOIN import_records r ON r.id=x.record_id WHERE r.pid=? AND x.is_snapshot=0 AND x.tx_type='payment' AND x.tx_date>=? AND x.tx_date<=? ORDER BY x.tx_date,x.id LIMIT 1001",[$pid,$f['from'],$f['to']])->fetchAll();
+ $importPays=q("SELECT x.tx_date,x.amount_toman,x.method,x.appointment_code FROM import_financial_transactions x JOIN import_records r ON r.id=x.record_id WHERE r.pid=? AND NOT EXISTS (SELECT 1 FROM boghrat_timeline_patients m WHERE m.record_id=r.id) AND x.is_snapshot=0 AND x.tx_type='payment' AND x.tx_date>=? AND x.tx_date<=? ORDER BY x.tx_date,x.id LIMIT 1001",[$pid,$f['from'],$f['to']])->fetchAll();
  $amounts=q("SELECT COALESCE(SUM(IF(e.created_at<?,COALESCE(b.net_toman,e.fee_toman),0)),0) opening,
  COALESCE(SUM(IF(e.created_at>=? AND e.created_at<DATE_ADD(?,INTERVAL 1 DAY),COALESCE(b.net_toman,e.fee_toman),0)),0) billed,
  COALESCE(SUM(IF(e.created_at>=? AND e.created_at<DATE_ADD(?,INTERVAL 1 DAY),COALESCE(b.discount_toman,0),0)),0) discounts
@@ -62,9 +64,10 @@ function patientReportDetails(array $f):array {
  $ledger=q('SELECT COALESCE(SUM(IF(entry_date<?,debit_toman-credit_toman,0)),0) opening,
  COALESCE(SUM(IF(entry_date>=? AND entry_date<=?,debit_toman,0)),0) debit,
  COALESCE(SUM(IF(entry_date>=? AND entry_date<=?,credit_toman,0)),0) credit FROM patient_account_ledger WHERE pid=? AND voided=0 AND entry_date<=?',[$f['from'],$f['from'],$f['to'],$f['from'],$f['to'],$pid,$f['to']])->fetch();
- $oldDiscount=(int)q("SELECT COALESCE(SUM(x.amount_toman),0) FROM import_financial_transactions x JOIN import_records r ON r.id=x.record_id WHERE r.pid=? AND x.tx_type='discount' AND x.is_snapshot=0 AND x.tx_date>=? AND x.tx_date<=?",[$pid,$f['from'],$f['to']])->fetchColumn();
+ $oldDiscount=(int)q("SELECT COALESCE(SUM(x.amount_toman),0) FROM import_financial_transactions x JOIN import_records r ON r.id=x.record_id WHERE r.pid=? AND NOT EXISTS (SELECT 1 FROM boghrat_timeline_patients m WHERE m.record_id=r.id) AND x.tx_type='discount' AND x.is_snapshot=0 AND x.tx_date>=? AND x.tx_date<=?",[$pid,$f['from'],$f['to']])->fetchColumn();
  $paid=array_sum(array_map(static fn($x)=>(int)$x['amount_toman'],$payments));
- $discount=(int)$amounts['discounts']+max(0,$oldDiscount);
+ $generalDiscount=(int)q("SELECT COALESCE(SUM(credit_toman),0) FROM patient_account_ledger WHERE pid=? AND voided=0 AND source_system='boghrat' AND entry_type='discount' AND entry_date>=? AND entry_date<=?",[$pid,$f['from'],$f['to']])->fetchColumn();
+ $discount=(int)$amounts['discounts']+max(0,$oldDiscount)+$generalDiscount;
  $adjust=$f['discount']==='exclude'?$discount:0;
  $opening=(int)$amounts['opening']-$prior+(int)$ledger['opening'];
  $change=(int)$amounts['billed']-$paid+(int)$ledger['debit']-(int)$ledger['credit']+$adjust;

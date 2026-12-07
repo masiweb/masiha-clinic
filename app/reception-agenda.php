@@ -77,7 +77,7 @@ function receptionAgendaApi(string $path):void {
     'id'=>(int)$row['id'],
     'patient'=>patientName($row),
     'time'=>jd($row['starts_at'],'HH:mm'),
-    'end_time'=>jd($row['ends_at'],'HH:mm'),
+    'end_time'=>$row['ends_at']===null?'':jd($row['ends_at'],'HH:mm'),
     'therapist'=>$row['therapist_name'],
     'label'=>$row['label_name'],
     'label_color'=>preg_match('/^#[0-9a-fA-F]{6}$/D',(string)$row['label_color'])?$row['label_color']:'#0e7490',

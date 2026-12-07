@@ -78,12 +78,12 @@
  const today=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  function updateSummary(){
   const patient=identityState==='existing'?statusTitle.textContent:(identityState==='new'?'بیمار جدید: '+[field('fname').value,field('lname').value].join(' '):'منتظر شناسایی بیمار'),therapist=field('therapist_id').selectedOptions[0]?.textContent||'';
-  const date=field('date').value,time=field('time').value;
+  const date=field('date').value,time=field('time').value,duration=field('duration').value;
   const parts=[
    ['بیمار',patient],
    ['درمانگر',therapist],
    ['تاریخ',date?dateFormat.format(dayDate(date)):'انتخاب نشده'],
-   ['ساعت / مدت',time?time+' · '+number.format(Number(field('duration').value))+' دقیقه':'انتخاب نشده']
+   ['ساعت / مدت',time?time+(duration?' · '+number.format(Number(duration))+' دقیقه':''):'انتخاب نشده']
   ];
   summary.replaceChildren();
   for(const [label,value] of parts){

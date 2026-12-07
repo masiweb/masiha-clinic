@@ -90,7 +90,7 @@ function nextAppointmentDefaults(int $previous,int $pid):array{
  if(!$s)throw new DomainException('نوبت قبلی این بیمار پیدا نشد.');
  $episode=q('SELECT status,planned_sessions FROM physio_episodes WHERE id=?',[$s['episode_id']])->fetch();$booked=(int)q("SELECT COUNT(*) FROM physio_sessions WHERE episode_id=? AND status IN ('scheduled','done')",[$s['episode_id']])->fetchColumn();$episodeId=$episode&&$episode['status']==='active'&&$booked<(int)$episode['planned_sessions']?(int)$s['episode_id']:0;
  $day=max(date('Y-m-d'),date('Y-m-d',strtotime(substr($s['starts_at'],0,10).' +1 day')));
- return ['therapist_id'=>(int)$s['therapist_id'],'clinic_id'=>(int)$s['clinic_id'],'service_id'=>(int)$s['service_id'],'episode_id'=>$episodeId,'visit_type_id'=>(int)$s['visit_type_id'],'room'=>$s['room'],'equipment'=>$s['equipment'],'duration'=>max(5,min(480,(int)((strtotime($s['ends_at'])-strtotime($s['starts_at']))/60))),'date'=>$day];
+ return ['therapist_id'=>(int)$s['therapist_id'],'clinic_id'=>(int)$s['clinic_id'],'service_id'=>(int)$s['service_id'],'episode_id'=>$episodeId,'visit_type_id'=>(int)$s['visit_type_id'],'room'=>$s['room'],'equipment'=>$s['equipment'],'duration'=>$s['ends_at']===null?'':max(5,min(480,(int)((strtotime($s['ends_at'])-strtotime($s['starts_at']))/60))),'date'=>$day];
 }
 
 function copyTherapistScheduleDays(int $tid,int $source,array $days):int{
