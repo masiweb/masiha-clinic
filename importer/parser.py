@@ -38,6 +38,40 @@ def clean(value):
     ).strip()
 
 
+def identity_text(value):
+    """Normalize digits and invisible display controls without joining fields."""
+    text = unicodedata.normalize("NFKC", latin(source_text(value)))
+    return "".join(char for char in text if unicodedata.category(char) != "Cf")
+
+
+_MOBILE_SPAN = re.compile(r"[+0-9(][+0-9().\-‐‑–— \t]*")
+_MOBILE_SEPARATOR = r"[().\-‐‑–— \t]*"
+_MOBILE_TOKEN = re.compile(
+    r"(?<![0-9])(?:0|\+98|0098|98)" + _MOBILE_SEPARATOR +
+    r"9(?:" + _MOBILE_SEPARATOR + r"[0-9]){9}(?![0-9])"
+)
+
+
+def ordered_mobiles(value):
+    numbers = []
+    for span in _MOBILE_SPAN.finditer(identity_text(value)):
+        fragment = span.group()
+        tokens = list(_MOBILE_TOKEN.finditer(fragment))
+        # Reject a partial match inside a longer phone-like number.
+        if len(tokens) == 1 and re.search(r"[+0-9]", _MOBILE_TOKEN.sub("", fragment)):
+            continue
+        for token in tokens:
+            digits = re.sub(r"[^0-9]", "", token.group())
+            mobile = "0" + digits[-10:]
+            if mobile not in numbers:
+                numbers.append(mobile)
+    return numbers
+
+
+def mobile_candidates(value):
+    return set(ordered_mobiles(value))
+
+
 def allowed_link(href, base):
     url = urljoin(base, href)
     parsed = urlparse(url)
@@ -74,7 +108,7 @@ def extract_profile(personal):
         "clinic_registered_jalali": digits(
             r"ثبت در مطب:\s*([0-9۰-۹٠-٩/\-]+)"
         ),
-        "national_id": digits(r"کد ملی:\s*([0-9۰-۹٠-٩]{10})"),
+        "national_id": digits(r"کد ملی:\s*([0-9۰-۹٠-٩]{10})(?![0-9۰-۹٠-٩])"),
         "father_name": first(
             r"نام پدر:\s*(.+?)(?=\s+وضعیت تاهل:|\s+وضعیت تأهل:|\s+تاریخ تولد:|\s+شغل:|\s+تحصیلات:|\s+قد:|\s+آدرس:|\s+بیماری(?:\s+های|‌های)\s+خاص:|\s+assignment\s+فرم|$)"
         ),
@@ -98,13 +132,17 @@ def extract_profile(personal):
     }
 
 
+# Grouped amounts use either a comma, an Arabic thousands separator, or spaces.
+MONEY_AMOUNT = r"(?:[0-9]{1,3}(?:[,٬، ][0-9]{3})+|[0-9]+)(?![0-9,٬،])"
+
+
 def money_number(value):
     text = clean(value)
-    match = re.search(r"-?\d[\d,]*", text)
+    match = re.search(r"-?" + MONEY_AMOUNT, text)
     if not match:
         return None
     try:
-        return int(match.group(0).replace(",", ""))
+        return int(re.sub(r"[,٬، ]", "", match.group(0)))
     except ValueError:
         return None
 
@@ -125,10 +163,10 @@ def split_services(value):
         amount = money_number(match.group(2)) if match and match.group(2) else None
         if name:
             items.append({"name": name, "amount_toman": amount})
-    return items[:100]
+    return items
 
 
-def split_goods(value):
+def split_goods(value, *, verified_only=False):
     text = clean(value)
     if not text:
         return []
@@ -141,8 +179,8 @@ def split_goods(value):
         if match:
             items.append({"quantity": int(match.group(1)), "name": clean(match.group(2))})
         else:
-            items.append({"quantity": 1, "name": part})
-    return items[:100]
+            items.append({"quantity": None if verified_only else 1, "name": part})
+    return items
 
 
 def normalize_form_name(value):
@@ -154,9 +192,9 @@ def normalize_form_name(value):
 
 
 def normalize_form_answer(value):
-    value=clean(value)
-    value=re.sub(r"\s*\(\s*-\s*\)\s*$","",value).strip()
-    return "" if value in ("-","--","—","(-)") else value[:2000]
+    value=clean(value).lstrip(":： ").strip()
+    value=re.sub(r"\s*\(\s*[-–—]\s*\)\s*$","",value).strip()
+    return "" if re.fullmatch(r"[-–—\s]*",value) else value[:2000]
 
 
 def extract_form_fields(forms):
@@ -227,14 +265,15 @@ def extract_form_fields(forms):
                 })
                 order+=1
             i+=consumed
-    return out[:2000]
+    return out
 
 
-def extract_history_summary(history):
+def extract_history_summary(history, *, verified_only=False):
     lines = [clean(line) for line in source_text(history).splitlines() if clean(line)]
     events = []
     current = {}
     finance_summary = {}
+    discount_layouts = {}
 
     summary_labels = {
         "درآمد خدمات": "service_revenue_toman",
@@ -250,22 +289,12 @@ def extract_history_summary(history):
 
     def flush():
         nonlocal current
-        if current and any(
-            current.get(key)
-            for key in (
-                "appointment_code",
-                "date_jalali",
-                "status",
-                "services",
-                "goods",
-                "notes",
-                "practitioner",
-                "debt",
-                "credit_toman",
-                "service_cost_toman",
-                "payments_toman",
-            )
-        ):
+        has_details = any(current.get(key) for key in (
+            "appointment_code", "date_jalali", "status", "services", "goods", "notes",
+            "practitioner", "debt", "credit_toman", "payment_methods", "refunds", "discounts",
+        ))
+        has_totals = any(key in current for key in ("payments_toman", "settled_toman", "service_cost_toman"))
+        if has_details or has_totals:
             charge = current.get("service_cost_toman")
             if charge is not None:
                 current["charge_total_toman"] = charge
@@ -277,7 +306,7 @@ def extract_history_summary(history):
                     if goods and charge >= service_total:
                         goods_total = charge - service_total
                         current["goods_cost_toman"] = goods_total
-                        if len(goods) == 1:
+                        if len(goods) == 1 and not verified_only:
                             goods[0]["amount_toman"] = goods_total
             current["discounts_toman"] = sum(
                 int(item.get("amount_toman") or 0)
@@ -285,10 +314,11 @@ def extract_history_summary(history):
             )
             events.append(current)
         current = {}
+        discount_layouts.clear()
 
     for index, line in enumerate(lines):
         for label, key in summary_labels.items():
-            match = re.search(re.escape(label) + r":\s*(-?[\d,]+)", line)
+            match = re.search(re.escape(label) + rf":\s*(-?{MONEY_AMOUNT})", line)
             if match:
                 value = money_number(match.group(1))
                 if value is not None:
@@ -308,9 +338,22 @@ def extract_history_summary(history):
         if match:
             current["time"] = match.group(1)
 
+        duration = re.search(r"مدت(?:\s+نوبت)?\s*[:：]?\s*(\d+)\s*دقیقه", line)
+        if duration:
+            current["duration"] = duration.group(1)
+        time_range = re.search(r"ساعت\s*([0-2]?\d:[0-5]\d)\s*(?:تا|–|-)\s*([0-2]?\d:[0-5]\d)", line)
+        if time_range:
+            current["end"] = time_range.group(2)
+
         match = re.search(r"کد نوبت:\s*(\d+)", line)
         if match:
-            current["appointment_code"] = match.group(1)
+            code = match.group(1)
+            if verified_only and current.get("appointment_code") not in (None, code):
+                date = current.get("date_jalali")
+                flush()
+                if date:
+                    current["date_jalali"] = date
+            current["appointment_code"] = code
 
         if "assignment_ind" in line:
             value = clean(line.split("assignment_ind", 1)[1])
@@ -349,7 +392,7 @@ def extract_history_summary(history):
         match = re.search(r"کالاهای ثبت شده:\s*(.+)$", line)
         if match:
             current["goods"] = clean(match.group(1))
-            current["goods_items"] = split_goods(match.group(1))
+            current["goods_items"] = split_goods(match.group(1), verified_only=verified_only)
 
         match = re.search(r"بدهی:\s*(.+)$", line)
         if match:
@@ -362,61 +405,115 @@ def extract_history_summary(history):
             elif current["debt"] == "تسویه حساب":
                 current["debt_toman"] = 0
 
-        match = re.search(r"بستانکاری:\s*([\d,]+)", line)
+        match = re.search(rf"بستانکاری:\s*({MONEY_AMOUNT})", line)
         if match:
             amount = money_number(match.group(1))
             if amount is not None:
                 current["credit_toman"] = amount
 
-        match = re.search(r"هزینه خدمات:\s*([\d,]+)", line)
+        match = re.search(rf"هزینه خدمات:\s*({MONEY_AMOUNT})", line)
         if match:
             amount = money_number(match.group(1))
             if amount is not None:
                 current["service_cost_toman"] = amount
 
-        match = re.search(
-            r"مجموع پرداختی:\s*([\d,]+).*?مجموع تسویه حساب:\s*([\d,]+)",
-            line,
-        )
-        if match:
-            paid = money_number(match.group(1))
-            settled = money_number(match.group(2))
-            if paid is not None:
-                current["payments_toman"] = paid
-            if settled is not None:
-                current["settled_toman"] = settled
+        for label, key in (("مجموع پرداختی", "payments_toman"),
+                           ("مجموع تسویه حساب", "settled_toman")):
+            match = re.search(rf"{label}:\s*(-?{MONEY_AMOUNT})", line)
+            if match:
+                amount = money_number(match.group(1))
+                if key in current and current[key] != amount:
+                    current["finance_conflict"] = True
+                current[key] = amount
 
-        amount_line = re.fullmatch(r"\(?\s*([\d,]+)\s*\)?", line)
-        if amount_line and index + 1 < len(lines):
-            next_line = lines[index + 1]
-            method_match = re.match(r"تومان\s*(.*)$", next_line)
-            if method_match:
-                amount = money_number(amount_line.group(1))
-                method = clean(method_match.group(1)) or "نامشخص"
-                if amount is not None:
-                    if method == "تخفیف":
-                        current.setdefault("discounts", []).append(
-                            {"amount_toman": amount, "method": "تخفیف"}
-                        )
-                    else:
-                        current.setdefault("payment_methods", []).append(
-                            {"amount_toman": amount, "method": method}
-                        )
+        inline = re.fullmatch(rf"\(?\s*({MONEY_AMOUNT})\s+تومان\s+تخفیف\s*\)?", line)
+        amount_line = re.fullmatch(rf"\(?\s*({MONEY_AMOUNT})\s*\)?", line)
+        if inline:
+            amount, method = money_number(inline.group(1)), "تخفیف"
+        elif amount_line and index + 1 < len(lines):
+            method_match = re.fullmatch(r"تومان\s*(.*)", lines[index + 1])
+            if not method_match:
+                continue
+            amount = money_number(amount_line.group(1))
+            method = clean(method_match.group(1) or "")
+            if method == "تخفیف)":
+                method = "تخفیف"
+            if not method and not verified_only:
+                method = "نامشخص"
+        else:
+            continue
+
+        if method == "تخفیف":
+            # The same entry can be rendered both inline and across two lines.
+            # Keep multiplicity within a layout, and count the two layouts once.
+            counts = discount_layouts.setdefault(amount, {True: 0, False: 0})
+            layout = bool(inline)
+            counts[layout] += 1
+            if counts[layout] > counts[not layout]:
+                current.setdefault("discounts", []).append({"amount_toman": amount, "method": method})
+        elif verified_only and re.match(r"^(?:بازگشت وجه|استرداد)(?:\s|$)", method):
+            current.setdefault("refunds", []).append({"amount_toman": amount, "method": method})
+        elif not verified_only or amount:
+            current.setdefault("payment_methods", []).append({"amount_toman": amount, "method": method})
 
     flush()
 
-    # Boghrat sometimes renders payment/credit details as a second block with
-    # the same date but without an appointment code. Merge that block only
-    # when there is exactly one coded encounter on the same date. This keeps
-    # payments attached to the visit without guessing on multi-visit days.
-    merged_events = []
+    # Page overlap can repeat the entire coded encounter.
+    unique_events = []
+    coded = {}
     for event in events:
-        if not event.get("appointment_code") and event.get("date_jalali"):
-            candidates = [
-                item for item in merged_events
-                if item.get("date_jalali") == event.get("date_jalali")
-                and item.get("appointment_code")
-            ]
+        code = event.get("appointment_code")
+        if code:
+            versions = coded.setdefault(code, [])
+            if event in versions:
+                continue
+            versions.append(event)
+        unique_events.append(event)
+
+    if verified_only:
+        # A separate finance card can corroborate an encounter when it names
+        # the same appointment. Preserve anonymous cards for reconciliation.
+        visits = {}
+        for event in unique_events:
+            if "service_cost_toman" in event and event.get("appointment_code") and event.get("date_jalali"):
+                key = event["appointment_code"], event["date_jalali"]
+                visits.setdefault(key, []).append(event)
+        merged = []
+        detail_keys = ("payment_methods", "discounts", "refunds")
+        for event in unique_events:
+            key = event.get("appointment_code"), event.get("date_jalali")
+            candidates = visits.get(key, [])
+            if (len(candidates) != 1
+                    or any(field in event for field in ("time", "practitioner", "status", "reason",
+                                                         "services", "goods", "notes", "service_cost_toman"))
+                    or not any(field in event for field in (*detail_keys, "payments_toman", "settled_toman"))):
+                merged.append(event)
+                continue
+            target = candidates[0]
+            for field in (*detail_keys, "payments_toman", "settled_toman"):
+                if field in event:
+                    if field in target and target[field] != event[field]:
+                        target["finance_conflict"] = True
+                    else:
+                        target[field] = event[field]
+            if event.get("finance_conflict"):
+                target["finance_conflict"] = True
+            target["discounts_toman"] = sum(item["amount_toman"] for item in target.get("discounts", []))
+        unique_events = merged
+
+    # Only receipt/discount blocks without independent visit details can be
+    # folded into a unique encounter on the same date.
+    appointments_by_date = {}
+    for event in unique_events:
+        if event.get("appointment_code"):
+            appointments_by_date.setdefault(event.get("date_jalali"), []).append(event)
+    merged_events = []
+    for event in unique_events:
+        if (not verified_only and not event.get("appointment_code") and event.get("date_jalali")
+                and (event.get("payment_methods") or event.get("discounts"))
+                and not any(event.get(key) for key in ("time", "practitioner", "status", "reason",
+                                                        "services", "goods", "notes", "service_cost_toman"))):
+            candidates = appointments_by_date.get(event["date_jalali"], [])
             if len(candidates) == 1:
                 target = candidates[0]
                 for key in ("payment_methods", "discounts"):
@@ -477,7 +574,7 @@ def extract_history_summary(history):
         finance_summary["credit_balance_toman"] = max(0, difference)
 
     transactions = []
-    for event_no, event in enumerate(events[:500]):
+    for event_no, event in enumerate(events):
         common = {
             "event_no": event_no,
             "date_jalali": event.get("date_jalali", ""),
@@ -503,6 +600,14 @@ def extract_history_summary(history):
                 "amount_toman": amount,
                 "method": clean(method.get("method", "")),
                 "description": "پرداخت مراجعه‌کننده",
+                "is_snapshot": False,
+            })
+        for refund in event.get("refunds") or []:
+            transactions.append({
+                **common,
+                "type": "refund",
+                "amount_toman": refund["amount_toman"],
+                "method": refund["method"],
                 "is_snapshot": False,
             })
         for discount in event.get("discounts") or []:
@@ -537,11 +642,11 @@ def extract_history_summary(history):
             })
 
     for tx in transactions:
-        if tx.get("type") != "payment" or tx.get("appointment_code") or not tx.get("date_jalali"):
+        if verified_only or tx.get("type") != "payment" or tx.get("appointment_code") or not tx.get("date_jalali"):
             continue
         candidates = [
             (event_no, event)
-            for event_no, event in enumerate(events[:500])
+            for event_no, event in enumerate(events)
             if event.get("date_jalali") == tx.get("date_jalali")
             and event.get("appointment_code")
             and event.get("charge_total_toman") is not None
@@ -560,14 +665,14 @@ def extract_history_summary(history):
                 ]
 
     return {
-        "events": events[:500],
-        "financial_lines": financial_lines[:500],
+        "events": events,
+        "financial_lines": financial_lines,
         "financial_summary": finance_summary,
-        "transactions": transactions[:2000],
+        "transactions": transactions,
     }
 
 
-def record_from_dom(row, personal, history, links, page, index, base, forms=None):
+def row_identity(row):
     if len(row) < 5:
         raise ValueError("columns_changed")
 
@@ -575,11 +680,11 @@ def record_from_dom(row, personal, history, links, page, index, base, forms=None
     national = clean(row[3])
     national = national if re.fullmatch(r"\d{10}", national) else ""
 
-    mobile_match = re.search(r"(?<!\d)09\d{9}(?!\d)", clean(row[4]))
-    mobile = mobile_match.group(0) if mobile_match else ""
+    mobiles = ordered_mobiles(row[4])
+    mobile = mobiles[0] if mobiles else ""
 
-    if not name or not personal.strip() or "اطلاعات شخصی" not in personal:
-        raise ValueError("empty_personal")
+    if not name:
+        raise ValueError("empty_patient_name")
 
     if national:
         identity = "national:" + national
@@ -587,6 +692,14 @@ def record_from_dom(row, personal, history, links, page, index, base, forms=None
         identity = "contact:" + name + "|" + mobile
     else:
         identity = "review:" + name + "|" + clean(row[2]) + "|" + clean(row[4])
+
+    return hashlib.sha256(identity.encode()).hexdigest(), name, national, mobile
+
+
+def record_from_dom(row, personal, history, links, page, index, base, forms=None, *, verified_only=False):
+    key, name, national, mobile = row_identity(row)
+    if not personal.strip() or "اطلاعات شخصی" not in personal:
+        raise ValueError("empty_personal")
 
     safe = []
     for link in links:
@@ -609,12 +722,12 @@ def record_from_dom(row, personal, history, links, page, index, base, forms=None
     profile["national_id"] = profile["national_id"] or national
 
     return {
-        "source_key": hashlib.sha256(identity.encode()).hexdigest(),
+        "source_key": key,
         "name": name,
         "national_id": national,
         "mobile": mobile,
         "profile": profile,
-        "history_summary": extract_history_summary(history),
+        "history_summary": extract_history_summary(history, verified_only=verified_only),
         "forms": forms or {},
         "form_fields": extract_form_fields(forms or {}),
         "confidence": "national" if national else ("contact" if mobile else "review"),

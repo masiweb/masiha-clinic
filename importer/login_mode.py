@@ -16,7 +16,7 @@ class PasswordModeError(Exception):
         super().__init__(code)
 
 
-def password_form(page, check_page, timeout=25):
+def password_form(page, check_page, timeout=25, *, call=None):
     """Return the two visible password-mode inputs or None if already in app."""
     deadline = time.monotonic() + timeout
     switched = False
@@ -41,11 +41,14 @@ def password_form(page, check_page, timeout=25):
             if count > 1:
                 raise PasswordModeError("password_switch_ambiguous")
             if count == 1 and switch.is_visible():
-                switch.click(timeout=10000)
+                if call is None:
+                    switch.click(timeout=max(1,int((deadline-time.monotonic())*1000)))
+                else:
+                    call(switch.click)
                 switched = True
                 # Check the newly rendered form immediately, without burning the wait budget.
                 continue
-        time.sleep(.35)
+        time.sleep(max(0,min(.05,deadline-time.monotonic())))
 
     raise PasswordModeError(
         "password_form_not_available" if switched else "login_form_changed"
