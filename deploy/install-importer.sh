@@ -12,7 +12,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y   python3 python3-venv python3-pip   xvfb xauth ca-certificates curl
+apt-get install -y   python3 python3-venv python3-pip   xvfb xauth x11vnc novnc websockify ca-certificates curl
 
 install -d -m 755 /opt/masiha-importer
 python3 -m venv /opt/masiha-importer/venv
@@ -26,16 +26,22 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers PLAYWRIGHT_DOWNLOAD_CONNE
 chgrp -R www-data /opt/masiha-importer
 chmod -R g+rX /opt/masiha-importer
 
-mariadb masiha_clinic < "$ROOT/deploy/import.sql"
-mariadb masiha_clinic < "$ROOT/deploy/boghrat-media.sql"
+# The fresh installer has already installed the exact live schema.
+# Do not replay old ALTER migrations over this schema.
+for table in import_checkpoints boghrat_source_id_runs boghrat_source_id_live_runs boghrat_source_id_live_targets boghrat_patient_source_ids boghrat_timeline_patients import_identity_reviews import_finance_reviews; do
+  [[ $(mariadb -Nse "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='masiha_clinic' AND TABLE_NAME='$table'") == 1 ]] || {
+    echo "Missing live schema table: $table"; exit 1;
+  }
+done
 
 install -d -m 700 -o www-data -g www-data   /var/lib/masiha-clinic/importer   /var/lib/masiha-clinic/importer/chrome-home   /var/lib/masiha-clinic/importer/chrome-config   /var/lib/masiha-clinic/importer/chrome-cache
 
 cat > /etc/systemd/system/masiha-importer.service <<'UNIT'
 [Unit]
 Description=Masiha Clinic read-only Boghrat importer
-After=network-online.target mariadb.service
+After=network-online.target mariadb.service masiha-browser-display.service
 Wants=network-online.target
+Requires=masiha-browser-display.service
 
 [Service]
 Type=oneshot
@@ -46,13 +52,15 @@ Environment=HOME=/var/lib/masiha-clinic/importer/chrome-home
 Environment=XDG_CONFIG_HOME=/var/lib/masiha-clinic/importer/chrome-config
 Environment=XDG_CACHE_HOME=/var/lib/masiha-clinic/importer/chrome-cache
 WorkingDirectory=/var/www/masiha-clinic/importer
-ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x900x24 -nolisten tcp" /opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/importer/worker.py
+Environment=DISPLAY=:99
+Environment=MASIHA_REQUIRE_SOURCE_ID=1
+ExecStart=/opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/importer/worker.py
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
+PrivateTmp=false
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/masiha-clinic/importer
+ReadWritePaths=/var/lib/masiha-clinic/importer /tmp
 MemoryMax=1280M
 MemorySwapMax=2G
 CPUQuota=50%
@@ -68,16 +76,22 @@ cat > /etc/systemd/system/masiha-importer.timer <<'UNIT'
 Description=Check for requested Masiha imports
 
 [Timer]
-OnBootSec=60
-OnUnitInactiveSec=60
+OnBootSec=5s
+OnUnitInactiveSec=5s
 Unit=masiha-importer.service
-AccuracySec=5
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target
 UNIT
 
+# Package the shared display and localhost-only browser bridge.
+for unit in masiha-browser-display.service masiha-browser-vnc.service masiha-browser-web.service masiha-manual-browser.service; do
+  install -m 644 "$ROOT/deploy/systemd/$unit" "/etc/systemd/system/$unit"
+done
 systemctl daemon-reload
+systemctl enable --now masiha-browser-display.service masiha-browser-vnc.service masiha-browser-web.service
+# Manual browser starts only after a manager configures the account. No live session is imported.
 systemctl enable --now masiha-importer.timer
 install -m 644 /dev/null /opt/masiha-importer/ready
 
