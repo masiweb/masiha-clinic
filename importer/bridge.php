@@ -205,6 +205,13 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
   response(['active'=>true,'run'=>$r,'connection'=>$c,'storage'=>$config['storage'],'source_id_mode'=>sourceIdMode((int)$r['id'])]);}
  if($op==='rebuild'){$recordId=(int)($in['record_id']??0);if(q('SELECT 1 FROM boghrat_timeline_patients WHERE record_id=?',[$recordId])->fetchColumn())response(['ok'=>false,'error'=>'native_record']);$record=$in['record']??[];$row=q('SELECT r.*,COALESCE(ir.created_by,0) actor FROM import_records r LEFT JOIN import_runs ir ON ir.id=r.run_id WHERE r.id=?',[$recordId])->fetch();if(!$row)response(['error'=>'missing']);$db->beginTransaction();persistStructuredRecord($recordId,$record);if($row['pid']&&function_exists('importApplyProfileArrayToPatient')){importApplyProfileArrayToPatient((int)$row['pid'],is_array($record['profile']??null)?$record['profile']:[],(int)$row['actor']);q("UPDATE inventory_movements SET pid=? WHERE source_record_id=? AND movement_type='historical_usage'",[(int)$row['pid'],$recordId]);importSyncOpeningLedger((int)$row['pid']);importSyncStructuredForms($recordId,(int)$row['pid']);}$db->commit();response(['ok'=>true,'pid'=>$row['pid']?(int)$row['pid']:null]);}
  $id=(int)($in['run_id']??0);$r=q('SELECT * FROM import_runs WHERE id=?',[$id])->fetch();if(!$r)response(['error'=>'missing']);
+ if($op==='parallel_finish'){
+  $db->beginTransaction();
+  q('SELECT id FROM import_connections WHERE id=1 FOR UPDATE');
+  q("UPDATE import_runs SET status='paused',message=? WHERE id=? AND status='running'",
+    [!empty($in['failed'])?'آزمایش پنج تب نیازمند بررسی است؛ پرونده‌های ثبت‌شده محفوظ‌اند.':'آزمایش محدود پنج تب پایان یافت؛ ادامه انتقال با دستور مدیر.',$id]);
+  $db->commit();response(['ok'=>true]);
+ }
  if($op==='checkpoint_init'){
   importCheckpointSchema();
   $last=q('SELECT * FROM import_checkpoints WHERE run_id=? ORDER BY id DESC LIMIT 1',[$id])->fetch();
@@ -265,7 +272,13 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    $used=(int)q('SELECT COUNT(*) FROM boghrat_source_id_live_targets WHERE run_id=?',[$id])->fetchColumn();
    $max=(int)q('SELECT COALESCE(MAX(ordinal),0) FROM boghrat_source_id_targets WHERE run_id=?',[$id])->fetchColumn();
    $targets=[];
+   $excluded=$in['parallel_excluded']??[];
+   if(!is_array($excluded)||!array_is_list($excluded)||count($excluded)>5||array_filter($excluded,fn($v)=>!sourceIdValid($v))){
+    $db->rollBack();response(['ok'=>false,'error'=>'parallel_claim_unconfirmed']);
+   }
    foreach($ids as $row=>$sourceId){
+    // Another tab owns this ID: do not overwrite its durable location.
+    if(in_array($sourceId,$excluded,true))continue;
     $key=sourceIdKey($r['account_key'],$sourceId);
     $target=q('SELECT * FROM boghrat_source_id_targets WHERE run_id=? AND source_id=? FOR UPDATE',[$id,$sourceId])->fetch();
     $live=$target?q('SELECT 1 FROM boghrat_source_id_live_targets WHERE run_id=? AND ordinal=?',[$id,$target['ordinal']])->fetchColumn():false;
