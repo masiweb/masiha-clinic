@@ -29,6 +29,17 @@ function historyGroups(int $pid):array{
   $g['identity_conflict']=(bool)q('SELECT 1 FROM import_patient_events e JOIN import_records r ON r.id=e.record_id WHERE r.account_key=? AND '.historyCodeSql('e.appointment_code').'=? AND (r.pid IS NULL OR r.pid<>?) LIMIT 1',[$g['account'],$g['code'],$pid])->fetchColumn();
   $g['link']=$links[$key]??null;
   // Read by source hash as well so reassigned import records cannot silently take over a review.
+  $nativeMap=q("SELECT m.session_id FROM boghrat_appointment_identity m
+   JOIN physio_sessions s ON s.id=m.session_id JOIN physio_episodes ep ON ep.id=s.episode_id
+   WHERE m.account_key=? AND m.appointment_code=? AND m.source_date IN (SELECT e.event_date FROM import_patient_events e
+      JOIN import_records ir ON ir.id=e.record_id WHERE ir.account_key=m.account_key AND ir.pid=? AND e.appointment_code=m.appointment_code)
+      AND ep.pid=? AND DATE(s.starts_at)=m.source_date AND s.status='done'",[$g['account'],$g['code'],$pid,$pid])->fetchColumn();
+  if ($nativeMap && $g['consistent'] && !$g['identity_conflict']) {
+   $g['link']=['pid'=>$pid,'decision'=>'native','session_id'=>$nativeMap,'version'=>0,'reason'=>'انتقال بومی بقراط'];
+   $g['review_valid']=true;
+   $g['native_import']=true;
+   continue;
+  }
   if(!$g['link'])$g['link']=q('SELECT * FROM visit_history_links WHERE source_hash=?',[$key])->fetch()?:null;
   $g['review_valid']=$g['link']&&(int)$g['link']['pid']===$pid&&hash_equals($g['evidence_hash'],$g['link']['evidence_hash'])&&!$g['identity_conflict'];
   if($g['review_valid']&&$g['link']['decision']==='native'){
@@ -59,7 +70,7 @@ function reviewCompletedHistory(int $pid,string $key,string $evidence,int $versi
   $old=q('SELECT * FROM visit_history_links WHERE source_hash=? FOR UPDATE',[$key])->fetch();
   if(($old&&(int)$old['pid']!==$pid)||($old?(int)$old['version']:0)!==$version)throw new DomainException('سابقه بررسی تغییر کرده است؛ صفحه را تازه کنید.');
   $data=historyGroups($pid);$g=$data['groups'][$key]??null;
-  if(!$g||!hash_equals($g['evidence_hash'],$evidence)||$g['identity_conflict'])throw new DomainException('هویت یا اطلاعات منبع تغییر کرده است؛ ابتدا اتصال پرونده را بررسی و صفحه را تازه کنید.');
+  if(!$g||!empty($g['native_import'])||!hash_equals($g['evidence_hash'],$evidence)||$g['identity_conflict'])throw new DomainException('هویت یا اطلاعات منبع تغییر کرده است؛ ابتدا اتصال پرونده را بررسی و صفحه را تازه کنید.');
   if(!$g['done']||($decision!=='exclude'&&!$g['consistent']))throw new DomainException('وضعیت یا تاریخ منبع ناسازگار است؛ این سابقه قابل شمارش نیست.');
   if($decision==='native'){
    $s=q('SELECT s.status,ep.pid FROM physio_sessions s JOIN physio_episodes ep ON ep.id=s.episode_id WHERE s.id=? FOR UPDATE',[$sessionId])->fetch();
@@ -84,7 +95,7 @@ function historyReviewView():void{
  foreach(array_slice($groups,($page-1)*20,20) as $g){echo '<section class="panel form-panel"><h2>نوبت '.e($g['code']).'</h2><p>تاریخ: '.e(implode(' / ',array_keys($g['dates']))).' · ردیف‌های منبع: '.fa($g['rows']).'</p>';
   echo '<p>'.($g['identity_conflict']?'تعارض اتصال پرونده؛ ابتدا هویت بررسی شود.':($g['review_valid']?'بررسی معتبر ثبت شده':'نیازمند بررسی')).'</p>';
   if($g['link']&&(int)$g['link']['pid']===$pid)echo '<p>تصمیم: '.e(['historical'=>'جلسه مستقل قبلی','native'=>'همان جلسه مسیحا','exclude'=>'خارج از شمارش'][$g['link']['decision']]??'').' · دلیل: '.e($g['link']['reason']).'</p>';
-  if(allowed('appointments.history')&&!$g['identity_conflict']){formstart('history_review');hidden('pid',$pid);hidden('source_hash',$g['source_hash']);hidden('evidence_hash',$g['evidence_hash']);hidden('version',$g['link']['version']??0);selectfield('decision','نتیجه تطبیق',[''=>'انتخاب کنید','historical'=>'جلسه مستقل از جلسات مسیحا','native'=>'همان جلسه ثبت‌شده در مسیحا','exclude'=>'خارج از شمارش با حفظ سابقه'],'','پس از بررسی هویت و اصل مراجعه انتخاب کنید.',true);field('session_id','شناسه جلسه مسیحا',0,'number','فقط برای اتصال به جلسه انجام‌شده همین بیمار.');field('reason','دلیل بررسی','','textarea','دلیل و تاریخچه تصمیم حفظ می‌شود.',true);formend('ثبت بررسی','/patient?id='.$pid);}
+  if(allowed('appointments.history')&&!$g['identity_conflict']&&empty($g['native_import'])){formstart('history_review');hidden('pid',$pid);hidden('source_hash',$g['source_hash']);hidden('evidence_hash',$g['evidence_hash']);hidden('version',$g['link']['version']??0);selectfield('decision','نتیجه تطبیق',[''=>'انتخاب کنید','historical'=>'جلسه مستقل از جلسات مسیحا','native'=>'همان جلسه ثبت‌شده در مسیحا','exclude'=>'خارج از شمارش با حفظ سابقه'],'','پس از بررسی هویت و اصل مراجعه انتخاب کنید.',true);field('session_id','شناسه جلسه مسیحا',0,'number','فقط برای اتصال به جلسه انجام‌شده همین بیمار.');field('reason','دلیل بررسی','','textarea','دلیل و تاریخچه تصمیم حفظ می‌شود.',true);formend('ثبت بررسی','/patient?id='.$pid);}
   echo '</section>';
  }
  echo '<div class="actions">';foreach([$page-1=>'قبل',$page+1=>'بعد'] as $n=>$label)if($n>=1&&$n<=$pages)echo '<a class="button secondary" href="/visit-history?pid='.$pid.'&amp;p='.$n.'">'.$label.'</a>';echo '</div>';endLayout();

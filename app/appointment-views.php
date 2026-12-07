@@ -176,7 +176,7 @@ function appointmentCell(string $key,array $s,array $display):void{
    echo '<div class="reception-admission-text">'.(trim($s['reception_notes']??'')!==''?nl2br(e($s['reception_notes'])):'توضیح پذیرش ثبت نشده').'</div></div>';
    break;
 
-  case 'time': echo '<div class="reception-visit-upper">';$minutes=max(0,(int)ceil((strtotime($s['ends_at'])-strtotime($s['starts_at']))/60));echo '<strong class="reception-time">'.jd($s['starts_at'],'HH:mm').'</strong><small class="reception-duration">مدت ویزیت: '.fa($minutes).' دقیقه</small><small>'.jd($s['starts_at'],'yyyy/MM/dd').'</small>';appointmentInlineLabel($s);echo '</div>';if($zone=receptionClinicalZone($display,'time'))receptionVisitZone($s,$zone);break;
+  case 'time': echo '<div class="reception-visit-upper">';$minutes=$s['ends_at']===null?null:max(0,(int)ceil((strtotime($s['ends_at'])-strtotime($s['starts_at']))/60));echo '<strong class="reception-time">'.jd($s['starts_at'],'HH:mm').'</strong><small class="reception-duration">'.($minutes===null?'':'مدت ویزیت: '.fa($minutes).' دقیقه').'</small><small>'.jd($s['starts_at'],'yyyy/MM/dd').'</small>';appointmentInlineLabel($s);echo '</div>';if($zone=receptionClinicalZone($display,'time'))receptionVisitZone($s,$zone);break;
   case 'therapist': echo '<div class="reception-visit-upper"><span class="reception-therapist">'.icon('users').e($s['therapist_name']).'</span>';if(displayVisible($display,'panels','room'))echo '<small>'.e($s['room']?:'بدون اتاق اختصاصی').'</small>';echo '</div>';if($zone=receptionClinicalZone($display,'therapist'))receptionVisitZone($s,$zone);break;
   case 'state':
    echo '<div class="reception-visit-upper">';

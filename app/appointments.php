@@ -102,7 +102,7 @@ function appointmentMetadata(int $id,int $version,array $input):void{
   if($type!==(int)$s['visit_type_id']&&$type&&!q('SELECT id FROM visit_types WHERE id=? AND active=1',[$type])->fetchColumn())throw new DomainException('نوع ویزیت فعال انتخاب کنید.');
   if($room!==$s['room']&&$room!=='')validateResources($room,$s['equipment']);
   $pid=(int)q('SELECT pid FROM physio_episodes WHERE id=?',[$s['episode_id']])->fetchColumn();
-  if(conflict($s['starts_at'],$s['ends_at'],$s['therapist_id'],$room,$s['equipment'],$pid,$id))throw new DomainException('اتاق یا زمان نوبت تداخل دارد.');
+  if($s['ends_at']!==null && conflict($s['starts_at'],$s['ends_at'],$s['therapist_id'],$room,$s['equipment'],$pid,$id))throw new DomainException('اتاق یا زمان نوبت تداخل دارد.');
   $before=['visit_type_id'=>$s['visit_type_id'],'room'=>$s['room']];
   $after=['visit_type_id'=>$type?:null,'room'=>$room];
   q('UPDATE physio_sessions SET visit_type_id=?,room=? WHERE id=?',[$type?:null,$room,$id]);

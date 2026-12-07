@@ -245,7 +245,7 @@ function financeV2($report=false):void{need($report?'reports':'finance');[$from,
     COALESCE(SUM(CASE WHEN t.tx_type='service_charge' THEN t.amount_toman ELSE 0 END),0) charges,
     COALESCE(SUM(CASE WHEN t.tx_type='discount' THEN t.amount_toman ELSE 0 END),0) discounts
     FROM import_financial_transactions t
-    WHERE t.is_snapshot=0 AND t.tx_date>=? AND t.tx_date<DATE_ADD(?,INTERVAL 1 DAY)",[$from,$to])->fetch();
+    WHERE t.is_snapshot=0 AND NOT EXISTS (SELECT 1 FROM boghrat_timeline_patients m WHERE m.record_id=t.record_id) AND t.tx_date>=? AND t.tx_date<DATE_ADD(?,INTERVAL 1 DAY)",[$from,$to])->fetch();
   $sourceDebt=(int)q("SELECT COALESCE(SUM(x.balance),0) FROM (
       SELECT pid,GREATEST(SUM(debit_toman-credit_toman),0) balance
       FROM patient_account_ledger WHERE voided=0 GROUP BY pid
@@ -258,7 +258,7 @@ function financeV2($report=false):void{need($report?'reports':'finance');[$from,
       FROM import_financial_transactions t
       JOIN import_records r ON r.id=t.record_id
       JOIN patients p ON p.pid=r.pid
-      WHERE t.is_snapshot=0 AND t.tx_date>=? AND t.tx_date<DATE_ADD(?,INTERVAL 1 DAY)
+      WHERE t.is_snapshot=0 AND NOT EXISTS (SELECT 1 FROM boghrat_timeline_patients m WHERE m.record_id=t.record_id) AND t.tx_date>=? AND t.tx_date<DATE_ADD(?,INTERVAL 1 DAY)
       ORDER BY t.tx_date DESC,t.id DESC LIMIT 50",[$from,$to])->fetchAll();
     $labels=['service_charge'=>'جمع هزینه مراجعه','payment'=>'پرداخت','discount'=>'تخفیف'];
     echo '<div class="table-scroll"><table><thead><tr><th>تاریخ</th><th>بیمار</th><th>نوع</th><th>مبلغ</th><th>روش</th><th>کد نوبت</th></tr></thead><tbody>';
@@ -286,7 +286,7 @@ function financeV2($report=false):void{need($report?'reports':'finance');[$from,
  if(!$report&&allowed('finance.edit')){echo '<section class="panel form-panel">';sectiontitle('صورتحساب و تخفیف دوره');formstart('fee_edit');selectfield('episode_id','دوره',$epopts,'','دوره مورد نظر.',true);formend('مشاهده صورتحساب','/finance');echo '</section>';}
  if(!$report&&allowed('finance.referral')){echo '<section class="panel form-panel">';sectiontitle('تعیین سهم معرفی بیمار');formstart('referral_save');echo '<div class="form-grid">';selectfield('episode_id','دوره',$epopts,'','درصد از مبلغ کل دوره محاسبه می‌شود.',true);field('recipient','معرف / دریافت‌کننده سهم','','text','نام شخص یا مرکز معرفی‌کننده.',true);selectfield('kind','نوع سهم',['percent'=>'درصد مبلغ دوره','fixed'=>'مبلغ ثابت'],'percent','مبنای محاسبه سهم معرفی.');field('value','مقدار سهم',0,'number','درصد تا ۱۰۰ یا مبلغ ثابت تومان.',true,false,'min="0" step="0.01"');echo '</div>';formend('ثبت سهم معرفی','/finance');echo '</section>';}
  if($report){
-  $historicalWhere='e.event_date>=? AND e.event_date<DATE_ADD(?,INTERVAL 1 DAY)'.($tid?' AND e.therapist_id='.(int)$tid:'');
+  $historicalWhere='NOT EXISTS (SELECT 1 FROM boghrat_appointment_identity m WHERE m.record_id=r.id AND m.appointment_code=e.appointment_code AND m.source_date=e.event_date) AND e.event_date>=? AND e.event_date<DATE_ADD(?,INTERVAL 1 DAY)'.($tid?' AND e.therapist_id='.(int)$tid:'');
   $historicalArgs=[$from,$to];
   $historical=q("SELECT COALESCE(s.name,e.practitioner,'بدون درمانگر') therapist,COUNT(*) visits,COUNT(DISTINCT r.pid) patients,
       SUM(e.status_code='done') done_count,SUM(e.status_code='absent') absent_count,SUM(e.status_code='cancelled') cancelled_count,
