@@ -23,6 +23,18 @@ jobs:
           python3 -m py_compile importer/*.py deploy/init.py
       - name: Install on the disposable runner (no external account)
         run: sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+      - name: Verify installed parallel runtime
+        run: |
+          runtime=/opt/masiha-importer/five-tab-pilot-20261207/importer
+          for file in audit.py audit_summary.py login_mode.py media.py mobile_identity.php parser.py source_id_native.php timeline_native.php timeline_v2.py; do
+            sudo cmp "importer/$file" "$runtime/$file"
+          done
+          for file in bridge.php parallel_pilot.py source_id_worker.py worker.py; do
+            sudo cmp "importer/parallel/$file" "$runtime/$file"
+          done
+          test "$(sudo readlink /opt/masiha-importer/five-tab-pilot-20261207/app)" = /var/www/masiha-clinic/app
+          sudo systemctl show masiha-importer.service -p CPUQuotaPerSecUSec --value | grep -Fx 1s
+          sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python -m py_compile "$runtime"/*.py
       - name: Validate PHP syntax
         run: find app public deploy importer -type f -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Confirm empty operational data and service configuration

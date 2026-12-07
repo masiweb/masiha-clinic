@@ -26,6 +26,22 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers PLAYWRIGHT_DOWNLOAD_CONNE
 chgrp -R www-data /opt/masiha-importer
 chmod -R g+rX /opt/masiha-importer
 
+# Deploy the tested parallel engine as an isolated runtime, sharing only
+# source modules that are identical to the single-tab engine. No account,
+# patient data, backup or browser profile is copied.
+PARALLEL=/opt/masiha-importer/five-tab-pilot-20261207
+APP=/var/www/masiha-clinic
+install -d -m 755 "$PARALLEL/importer"
+for file in audit.py audit_summary.py login_mode.py media.py mobile_identity.php parser.py source_id_native.php timeline_native.php timeline_v2.py; do
+  install -m 644 "$APP/importer/$file" "$PARALLEL/importer/$file"
+done
+for file in bridge.php parallel_pilot.py source_id_worker.py worker.py; do
+  install -m 644 "$APP/importer/parallel/$file" "$PARALLEL/importer/$file"
+done
+ln -sfn "$APP/app" "$PARALLEL/app"
+for file in "$PARALLEL"/importer/*.php; do php -l "$file" >/dev/null; done
+/opt/masiha-importer/venv/bin/python -m py_compile "$PARALLEL"/importer/*.py
+
 # The fresh installer has already installed the exact live schema.
 # Do not replay old ALTER migrations over this schema.
 for table in import_checkpoints boghrat_source_id_runs boghrat_source_id_live_runs boghrat_source_id_live_targets boghrat_patient_source_ids boghrat_timeline_patients import_identity_reviews import_finance_reviews; do
@@ -63,7 +79,7 @@ ProtectHome=true
 ReadWritePaths=/var/lib/masiha-clinic/importer /var/lib/masiha-clinic/patient-photos /tmp
 MemoryMax=1280M
 MemorySwapMax=2G
-CPUQuota=50%
+CPUQuota=100%
 TimeoutStartSec=infinity
 TimeoutStopSec=30
 

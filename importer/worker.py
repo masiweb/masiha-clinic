@@ -46,6 +46,8 @@ def visible_block(page,signing_in=False,allow_default_otp=False):
 
 READINESS_SECONDS=10
 PERSONAL_TAB_READINESS_SECONDS=15
+RECEPTION_READINESS_SECONDS=45
+PAGINATION_READINESS_SECONDS=30
 _BUSY='md-progress-linear,md-progress-circular,[role="progressbar"],[aria-busy="true"],.loading,.spinner,.skeleton,[data-loading="true"]'
 _PLACEHOLDER=re.compile(r'\{\{|در حال بارگذاری|لطفا[ً]? صبر کنید|\bloading(?:\b|…) |^\s*(?:loading[. …]*|[. …-]+)\s*$',re.I|re.M)
 _LOCATION=(1,0)
@@ -62,7 +64,10 @@ class ReadinessTimeout(Stop):
 class Readiness:
  def __init__(self,stage,number=None,index=None):
   self.error=ReadinessTimeout(stage,number,index)
-  self.end=time.monotonic()+(PERSONAL_TAB_READINESS_SECONDS if stage=='personal_tab' else READINESS_SECONDS)
+  seconds={'personal_tab':PERSONAL_TAB_READINESS_SECONDS,'reception_page':RECEPTION_READINESS_SECONDS,
+           'patient_list_pagination':PAGINATION_READINESS_SECONDS,'patient_list':PAGINATION_READINESS_SECONDS,
+           'source_id_live_page':PAGINATION_READINESS_SECONDS}.get(stage,READINESS_SECONDS)
+  self.end=time.monotonic()+seconds
 
  def remaining(self):
   remaining=self.end-time.monotonic()
@@ -300,15 +305,26 @@ def turn_page(page,wanted):
     "(rows, marker) => rows.forEach(row => row.setAttribute('data-masiha-list-page', marker))",marker)
   digits=''.join('['+d+'۰۱۲۳۴۵۶۷۸۹'[int(d)]+'٠١٢٣٤٥٦٧٨٩'[int(d)]+']' for d in str(wanted))
   visible=page.locator('li[role="button"]:visible').filter(has_text=re.compile(r'^\s*'+digits+r'\s*$'))
+  direct=None
   if visible.count()==1:move=visible
   else:
-   arrow='keyboard_arrow_left' if direction>0 else 'keyboard_arrow_right'
-   nxt=page.locator('li[role="button"]:visible').filter(has_text=arrow)
-   if nxt.count()!=1 or 'disable' in (deadline.call(nxt.get_attribute,'class') or ''):
-    if direction>0 and nxt.count()==1:raise Stop('end_of_list','complete')
-    raise Stop('pagination_mismatch')
-   deadline.error.number=current+direction
-   move=nxt
+   # The visible ellipsis is the source's native direct-page control.
+   # Scope to the active paginator, never guess an endpoint or mutate Angular.
+   pager=page.locator('li[role="button"].active:visible').locator('..')
+   side='left' if direction>0 else 'right'
+   ellipsis=pager.locator(f"span.pg-hellip[ng-click=\"directGo('{side}')\"]:visible")
+   if ellipsis.count()>1:raise Stop('pagination_mismatch')
+   if ellipsis.count()==1:
+    direct=ellipsis
+    move=ellipsis
+   else:
+    arrow='keyboard_arrow_left' if direction>0 else 'keyboard_arrow_right'
+    nxt=page.locator('li[role="button"]:visible').filter(has_text=arrow)
+    if nxt.count()!=1 or 'disable' in (deadline.call(nxt.get_attribute,'class') or ''):
+     if direction>0 and nxt.count()==1:raise Stop('end_of_list','complete')
+     raise Stop('pagination_mismatch')
+    deadline.error.number=current+direction
+    move=nxt
 
   def ready():
    visible_block(page)
@@ -320,7 +336,29 @@ def turn_page(page,wanted):
   mark_previous()
   try:
    deadline.call(move.click)
+   if direct is not None:
+    side_name='Right' if side=='right' else 'Left'
+    field=pager.locator(f'li[ng-if="ctrl.more{side_name}"] input.pg-directGo[ng-show="ctrl.{side}Direct"][ng-enter="set(ctrl.directGo)"][aria-hidden="false"]:visible')
+    deadline.call(field.wait_for,state='visible')
+    if field.count()!=1:raise Stop('pagination_mismatch')
+    low=deadline.call(field.get_attribute,'min') or ''
+    high=deadline.call(field.get_attribute,'max') or ''
+    if not low.isdecimal() or not high.isdecimal() or int(low)!=1 or int(high)<current:
+     raise Stop('pagination_mismatch')
+    if wanted>int(high):
+     # The UI declares the last valid page. Close the input without submitting.
+     deadline.call(field.press,'Tab')
+     raise Stop('end_of_list','complete')
+    if wanted<int(low):raise Stop('pagination_mismatch')
+    deadline.call(field.fill,str(wanted))
+    deadline.call(field.press,'Enter')
+    print(f'Pagination direct jump: {current} -> {wanted}',flush=True)
    current=deadline.until(ready)
+   # Angular may retain an input until it loses focus. Blur only the
+   # paginator input, never another control or the selected patient row.
+   if direct is not None:
+    focused=page.locator('input.pg-directGo:focus')
+    if focused.count()==1:deadline.call(focused.press,'Tab')
   finally:
    page.locator(f'[data-masiha-list-page="{marker}"]').evaluate_all(
     "rows => rows.forEach(row => row.removeAttribute('data-masiha-list-page'))")
@@ -2378,15 +2416,18 @@ _PROFILE_NAME_LABEL=re.compile(r'(?:نام و نام خانوادگی|نام ب�
 
 
 def _mobile_profile(personal,cells):
+ def reject(reason):
+  print('Source ID profile check: '+reason,flush=True)
+  return None
  _,name,row_national,_=row_identity(cells)
  mobiles=ordered_mobiles(cells[4])
- if not 1<=len(mobiles)<=2:return None
+ if not 1<=len(mobiles)<=2:return reject('row_mobile_unconfirmed')
  mobile=mobiles[0]
  allowed=set(mobiles)
  fields=identity_text(personal).translate(str.maketrans('يك','یک'))
  lines=fields.splitlines()
  for line_no,line in enumerate(lines):
-  if re.fullmatch(r'[+0-9().\-‐‑–— \t]+',line) and mobile_candidates(line)-allowed:return None
+  if re.fullmatch(r'[+0-9().\-‐‑–— \t]+',line) and mobile_candidates(line)-allowed:return reject('profile_mobile_conflict')
   labels=list(_PROFILE_MOBILE_LABEL.finditer(line))
   for index,label in enumerate(labels):
    value=line[label.end():labels[index+1].start() if index+1<len(labels) else len(line)]
@@ -2395,22 +2436,22 @@ def _mobile_profile(personal,cells):
     next_line=lines[line_no+1].lstrip()
     if re.match(r'[+0-9(]',next_line):value=next_line
    numbers=mobile_candidates(value)
-   if numbers-allowed:return None
-   if re.search(r'[0-9]',value) and not numbers:return None
+   if numbers-allowed:return reject('profile_mobile_conflict')
+   if re.search(r'[0-9]',value) and not numbers:return reject('profile_mobile_format')
  names=re.findall(_PROFILE_NAME_LABEL.pattern+r'[ \t]*([^\n]+)',fields)
  def person(value):
   return ' '.join(value.translate(str.maketrans('يك‌','یک ')).split()).casefold()
  for value in names:
   value=re.split(r'(?:کد[ \t]+ملی|(?:شماره[ \t]+)?(?:موبایل|تلفن همراه|همراه))[ \t]*[:：]',value,1)[0]
-  if value.strip(' \t-—') and person(value)!=person(name):return None
+  if value.strip(' \t-—') and person(value)!=person(name):return reject('profile_name_conflict')
  national=''
  for match in _PROFILE_NATIONAL_LABEL.finditer(fields):
   value=re.match(r'[ \t]*(?:\n[ \t]*)?([0-9][0-9 .-]*)',fields[match.end():])
   if not value:continue
   candidate=re.sub(r'[^0-9]','',value[1])
-  if not _national_key(candidate) or (national and national!=candidate):return None
+  if not _national_key(candidate) or (national and national!=candidate):return reject('profile_national_unconfirmed')
   national=candidate
- if row_national and (not _national_key(row_national) or national and row_national!=national):return None
+ if row_national and (not _national_key(row_national) or national and row_national!=national):return reject('row_national_conflict')
  result=dict(name=name,mobile=mobile,national=national or row_national)
  if len(mobiles)==2:result['mobile_secondary']=mobiles[1]
  return result
@@ -2625,6 +2666,13 @@ def main():
  global RUN,_LOCATION
  cfg=bridge('config')
  if not cfg.get('active'):return
+ if cfg.get('five_tab_pilot') is True:
+  RUN=int(cfg['run']['id'])
+  if not 1<=int(cfg['run']['total_limit'])<=50:raise Stop('parallel_limit_requires_single_tab','blocked')
+  target=pathlib.Path('/opt/masiha-importer/five-tab-pilot-20261207/importer/parallel_pilot.py')
+  if not target.is_file():raise Stop('parallel_pilot_unavailable','blocked')
+  import sys
+  os.execv(sys.executable,[sys.executable,str(target)])
  r=cfg['run'];_LOCATION=(int(r['page_no']),int(r['row_no']));RUN=int(r['id']);c=cfg['connection'];storage=pathlib.Path(cfg['storage']);private=storage/'importer';private.mkdir(mode=0o700,exist_ok=True)
  if os.environ.get('MASIHA_REQUIRE_SOURCE_ID')=='1' and cfg.get('source_id_mode') is not True:raise Stop('source_id_mode_required','blocked')
  lock=open(private/'worker.lock','w')

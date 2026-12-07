@@ -49,6 +49,7 @@ function importDashboardFragments(array $c):array{
  else{
   if($r&&($r['status']!=='complete'||$check['incomplete']>0)){formstart('import_resume');hidden('run_id',$r['id']);echo '<button class="button primary" type="submit">ادامه انتقال</button></form>';}
   formstart('import_start');hidden('start_page',1);hidden('start_row',1);echo '<button class="button '.($r?'secondary':'primary').'" type="submit">'.($r?'انتقال از ابتدا':'شروع انتقال').'</button></form>';
+  formstart('import_start_five50');hidden('start_page',1);hidden('start_row',1);echo '<button class="button secondary" type="submit">آزمایش از ابتدا (۵۰ مراجعه، '.fa(importParallelTabs()).' تب)</button></form>';
  }
  if(!$r||$r['status']!=='running')echo '<a class="button secondary import-reset-button" href="/imports?reset=1">حذف داده‌های واکشی‌شده</a>';
  echo '<a class="button secondary" href="/imports?browser=1" target="_blank" rel="noopener noreferrer">مرورگر بقراط</a></div>';
