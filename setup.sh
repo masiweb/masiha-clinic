@@ -84,8 +84,9 @@ for dir in app public deploy importer; do
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
-if git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
-  printf '{"commit":"%s"}\n' "$(git -C "$ROOT" rev-parse HEAD)" > "$APP/deploy/release.json"
+if git -c safe.directory="$ROOT" -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+  printf '{"commit":"%s"}\n' "$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse HEAD)" > "$APP/deploy/release.json"
+  chmod 644 "$APP/deploy/release.json"
 fi
 
 find "$APP/app" "$APP/public" -type d -exec chmod 755 {} +
