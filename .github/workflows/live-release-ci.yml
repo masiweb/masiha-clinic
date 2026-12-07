@@ -28,7 +28,7 @@ jobs:
       - name: Confirm empty operational data and service configuration
         run: |
           sudo python3 tests/live_release.py --installed
-          curl -fsS http://127.0.0.1/health
+          curl -fsS http://127.0.0.1/health | python3 -c 'import json,os,sys; x=json.load(sys.stdin); assert x["ok"] is True and x["release"]==os.environ["GITHUB_SHA"]'
           sudo nginx -t
           for unit in mariadb nginx php8.3-fpm masiha-importer.timer masiha-browser-display.service masiha-browser-vnc.service masiha-browser-web.service; do
             sudo systemctl is-active "$unit"
