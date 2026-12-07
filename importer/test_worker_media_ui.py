@@ -1,11 +1,14 @@
 """Synthetic DOM checks for the visible gallery and visit attachment selectors."""
 import base64
+import copy
 import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import worker
-from worker import Stop, _click_visible_tab, _ehr_filter_count, _fetch_approved_media, _mark_gallery_root, _mark_visit_target, _visit_section, close_patient_file
+from worker import Stop, _click_visible_tab, _ehr_filter_count, _fetch_approved_media, _mark_gallery_root, close_patient_file
+import timeline_v2
+import source_id_worker
 from playwright.sync_api import sync_playwright
 
 PIXEL = base64.b64encode(bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082")).decode()
@@ -56,18 +59,12 @@ def main():
         marked = []
         try:
             worker._ehr_filter_count = lambda _page, _label: 0
-            worker._media_scan_done = lambda _record_id, _scope: False
+            worker._media_scan_done = lambda _record_id, _scope, _expected=None: False
             worker._mark_scan = lambda *args: marked.append(args)
             gallery = worker.scan_gallery(None, 77, "test-key", "https://app.boghrat.com/clinic", pathlib.Path("/tmp"))
             documents = worker.scan_documents(None, 77)
             assert gallery["empty"] is True and documents["empty"] is True
             assert [x[1] for x in marked] == ["gallery", "documents"]
-            visits = worker._mark_empty_appointments(77, [
-                {"appointment_code": "50218124", "date_jalali": "1405/09/04", "time": "11:00"},
-                {"appointment_code": "50218125", "date_jalali": "1405/09/05", "time": "10:00"},
-            ])
-            assert visits == 2
-            assert [x[2] for x in marked[-2:]] == ["appointment", "appointment"]
             assert all(x[4:7] == (0, 0, 0) for x in marked)
         finally:
             worker._ehr_filter_count = original_count
@@ -96,17 +93,75 @@ def main():
         close_patient_file(page)
         assert page.locator(".view-ehr-documents").count() == 0
 
-        page.set_content(f'''<div class="visit-card" style="width:700px;height:350px">
-          <h3>مدارک و فرم‌ها:</h3>
-          <img style="width:220px;height:180px" src="data:image/png;base64,{PIXEL}">
-          <p>کد نوبت: 50218124</p><p>1405/09/04</p>
+
+        # Current All timeline: synthetic fixture only, no production identities.
+        page.set_content('''<div id="timeline">
+          <div class="ehrFilterCont">
+            <md-checkbox aria-checked="true"><div class="_md-label"><span>همه</span><b>3</b></div></md-checkbox>
+            <md-checkbox><div class="_md-label"><span>نوبت ها</span><b>2</b></div></md-checkbox>
+            <md-checkbox><div class="_md-label"><span>عکس ها</span><b>0</b></div></md-checkbox>
+            <md-checkbox><div class="_md-label"><span>مدارک</span><b>2</b></div></md-checkbox>
+            <md-checkbox><div class="_md-label"><span>فرم ها</span><b>1</b></div></md-checkbox>
+          </div>
+          <div class="ehr-date-card">
+            <div class="ehr-date-card-dateLink">1405/09/04</div>
+            <div class="content">
+              <div class="ehr-appointment-block">
+                <p>کد نوبت: 900001</p><p>09:00</p><p>ویزیت شده</p>
+                <div class="ehr-records-section">
+                  <div>تاریخ مدرک: 1405/09/01</div><button>دانلود</button>
+                </div>
+              </div>
+              <div class="ehr-appointment-block"><p>کد نوبت: 900002</p><p>11:00</p><p>ویزیت شده</p></div>
+              <div class="ehr-records-section">
+                <div>مدارک عمومی</div><div>تاریخ مدرک: 1405/09/02</div><button>دانلود</button>
+              </div>
+              <div class="ehr-form-card">
+                <div class="formCont hidesOnSummary"><div class="smallBtnGroup"><p>فرم آزمایشی</p></div></div>
+                <p>1405/09/03</p><button ng-click="quickViewForm(sample)" aria-label="مشاهده">مشاهده</button>
+              </div>
+            </div>
+          </div>
         </div>''')
-        found = _visit_section(page)
-        assert found is not None
-        visit_meta, visit_root = found
-        assert visit_meta["code"] == "50218124", visit_meta
-        assert _visit_section(page,"99999") is None
-        assert len(visit_meta["images"]) == 1, visit_meta
+        root = page.locator('#timeline')
+        result = timeline_v2.read_structure(root)
+        assert result['ready'], result['issues']
+        assert [a['code'] for a in result['appointments']] == ['900001', '900002']
+        first, second = result['items']
+        assert (first['owner'], first['appointment_code'], first['date'], first['appointment_date']) == ('appointment','900001','1405/09/01','1405/09/04')
+        assert second['owner'] == 'general' and second['appointment_code'] == '' and second['date'] == '1405/09/02'
+        assert result['forms'][0]['title'] == 'فرم آزمایشی' and result['forms'][0]['date'] == '1405/09/03'
+        snapshot = root.evaluate(timeline_v2.TIMELINE_JS, False)
+        last = copy.deepcopy(snapshot)
+        attachment = last['cards'][0]['records'][1]['attachments'][0]
+        attachment['general'] = False
+        attachment['explicitCodes'] = []
+        assigned = timeline_v2.classify(last)
+        assert assigned['ready'] and assigned['items'][1]['appointment_code'] == '900002'
+        assert assigned['items'][1]['assignment_basis'] == 'last_appointment_policy'
+        last['cards'][0]['appointments'][1]['time'] = '09:00'
+        held = timeline_v2.classify(last)
+        assert not held['ready'] and 'timeline_attachment_ownership_unconfirmed' in held['issues']
+        wrong_count = copy.deepcopy(snapshot)
+        wrong_count['expectedAppointments'] = 3
+        assert not timeline_v2.classify(wrong_count)['ready']
+        wrong_form_count = copy.deepcopy(snapshot)
+        wrong_form_count['expectedForms'] = 2
+        assert not timeline_v2.classify(wrong_form_count)['ready']
+        empty = {'allSelected':True,'pending':False,'cards':[],'emptyConfirmed':True,
+                 'expectedAppointments':0,'unresolvedPagination':False,'expectedForms':0,
+                 'positiveMedia':False,'positiveFiles':False,'unclassifiedDownload':False}
+        assert timeline_v2.classify(empty)['ready']
+        empty['emptyConfirmed'] = False
+        assert not timeline_v2.classify(empty)['ready']
+
+        fields = worker._structured_form_fields({'rows':[
+            {'label':'سؤال نمونه','answer':''},
+            {'label':'توضیحات نمونه','answer':'پاسخ آزمایشی'}
+        ]}, 'فرم آزمایشی','1405/09/03')
+        assert fields[0]['field_value'] == '1405/09/03' and fields[0]['is_meta']
+        assert fields[1]['field_value'] == '' and not fields[1]['is_meta']
+        assert fields[2]['field_value'] == 'پاسخ آزمایشی'
 
         page.set_content('''<div class="view-ehr-documents"><div style="width:400px;height:160px"><h3>مدارک</h3><div>1405/09/04 <a href="https://app.boghrat.com/media/example.pdf" download>دانلود</a></div></div></div>''')
         doc_root=worker._document_root(page)
@@ -115,37 +170,36 @@ def main():
         assert len(links)==1 and links[0]['date']=='1405/09/04'
         assert links[0]['src'].endswith('example.pdf')
 
-        page.set_content('''<div style="width:700px;height:350px"><h3>مدارک و فرم‌ها:</h3><a href="https://app.boghrat.com/media/example.pdf" download>دانلود</a><p>کد نوبت: 12345</p><p>1405/09/04</p></div>''')
-        details=_visit_section(page)
-        assert details is not None and len(details[0]['downloads'])==1
-
-        page.set_content('''
-          <div class="visit-row" style="display:flex;width:950px;height:250px;margin:12px">
-            <div class="date-column" style="width:120px">چهارشنبه<br>۱۴۰۵/۰۹/۰۴</div>
-            <div class="visit-card" onclick="window.opened='50218124'" style="width:740px;height:220px;border:1px solid;padding:12px">
-              <div>حمیدرضا نجاتی</div><div>کد نوبت: 50218124</div><div>11:00</div>
-            </div>
-          </div>
-          <div class="visit-row" style="display:flex;width:950px;height:250px;margin:12px">
-            <div class="date-column" style="width:120px">شنبه<br>1405/08/30</div>
-            <div class="visit-card" onclick="window.opened='49818612'" style="width:740px;height:220px;border:1px solid;padding:12px">
-              <div>حمیدرضا نجاتی</div><div>کد نوبت: 49818612</div><div>09:00</div>
-            </div>
-          </div>
-        ''')
-        target = _mark_visit_target(page, '50218124', '1405/09/04', '11:00', 'حمیدرضا نجاتی')
-        assert target is not None and '50218124' in target['text'], target
-        page.locator('[data-masiha-visit-target="1"]').click()
-        assert page.evaluate('window.opened') == '50218124'
-        target = _mark_visit_target(page, '49818612', '1405/08/30', '09:00', 'حمیدرضا نجاتی')
-        assert target is not None and '49818612' in target['text'], target
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is not None
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', '') is not None
-        page.set_content('''
-          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218124</div><div>11:00</div></div></div>
-          <div class="visit-row" style="display:flex;width:950px;height:250px"><div>1405/09/04</div><div class="visit-card" style="width:740px;height:220px"><div>حمیدرضا نجاتی</div><div>کد نوبت: 50218125</div><div>11:00</div></div></div>
-        ''')
-        assert _mark_visit_target(page, '', '1405/09/04', '11:00', 'حمیدرضا نجاتی') is None
+        # Current source ID proof must reject row shifts, duplicate IDs and a wrong panel.
+        page.set_content('''<table><tbody>
+          <tr ng-repeat="item in patients track by item.id" data-test-id="synthetic-a"><td><button aria-label="more_vert">menu</button></td></tr>
+          <tr ng-repeat="item in patients track by item.id" data-test-id="synthetic-b"><td><button aria-label="more_vert">menu</button></td></tr>
+        </tbody></table><div id="patient-panel" data-test-id="synthetic-a">profile</div>
+        <script>window.angular={element:e=>({scope:()=>e.id==='patient-panel'?{patient:{id:e.dataset.testId}}:{item:{id:e.dataset.testId}}})};</script>''')
+        assert source_id_worker.row_ids(worker,page) == ('synthetic-a','synthetic-b')
+        proof = {'source_id':'synthetic-a','page_ids':['synthetic-a','synthetic-b']}
+        source_id_worker.check_row(worker,page,0,proof)
+        source_id_worker.check_panel(worker,page.locator('#patient-panel'),'synthetic-a')
+        try:
+            source_id_worker.check_panel(worker,page.locator('#patient-panel'),'synthetic-b')
+        except Stop as exc:
+            assert exc.code == 'source_id_panel_mismatch'
+        else:
+            raise AssertionError('mismatched profile accepted')
+        page.evaluate("document.querySelector('tbody').appendChild(document.querySelector('tr'))")
+        try:
+            source_id_worker.check_row(worker,page,0,proof)
+        except Stop as exc:
+            assert exc.code == 'source_id_list_changed'
+        else:
+            raise AssertionError('shifted row accepted')
+        page.locator('tr').last.evaluate("e=>e.dataset.testId='synthetic-b'")
+        try:
+            source_id_worker.row_ids(worker,page)
+        except Stop as exc:
+            assert exc.code == 'source_id_unconfirmed'
+        else:
+            raise AssertionError('duplicate source ID accepted')
 
         page.route("https://app.boghrat.com/synthetic-media-test", lambda route: route.fulfill(status=200, content_type="text/html", body="<html><body></body></html>"))
         page.goto("https://app.boghrat.com/synthetic-media-test")
@@ -242,4 +296,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    print("synthetic gallery and visit DOM tests: OK")
+    print("synthetic live gallery, timeline, form and source-ID DOM tests: OK")
