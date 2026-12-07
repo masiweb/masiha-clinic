@@ -34,7 +34,7 @@ for table in import_checkpoints boghrat_source_id_runs boghrat_source_id_live_ru
   }
 done
 
-install -d -m 700 -o www-data -g www-data   /var/lib/masiha-clinic/importer   /var/lib/masiha-clinic/importer/chrome-home   /var/lib/masiha-clinic/importer/chrome-config   /var/lib/masiha-clinic/importer/chrome-cache
+install -d -m 700 -o www-data -g www-data   /var/lib/masiha-clinic/importer   /var/lib/masiha-clinic/importer/chrome-home   /var/lib/masiha-clinic/importer/chrome-config   /var/lib/masiha-clinic/importer/chrome-cache /var/lib/masiha-clinic/patient-photos
 
 cat > /etc/systemd/system/masiha-importer.service <<'UNIT'
 [Unit]
@@ -60,7 +60,7 @@ NoNewPrivileges=true
 PrivateTmp=false
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/masiha-clinic/importer /tmp
+ReadWritePaths=/var/lib/masiha-clinic/importer /var/lib/masiha-clinic/patient-photos /tmp
 MemoryMax=1280M
 MemorySwapMax=2G
 CPUQuota=50%

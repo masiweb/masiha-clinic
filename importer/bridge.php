@@ -269,7 +269,7 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
     $key=sourceIdKey($r['account_key'],$sourceId);
     $target=q('SELECT * FROM boghrat_source_id_targets WHERE run_id=? AND source_id=? FOR UPDATE',[$id,$sourceId])->fetch();
     $live=$target?q('SELECT 1 FROM boghrat_source_id_live_targets WHERE run_id=? AND ordinal=?',[$id,$target['ordinal']])->fetchColumn():false;
-    if(!$live && $used>=$count)continue;
+    if(!$live && $count>0 && $used>=$count)continue;
     if(!$target){
      $ordinal=++$max;
      q('INSERT INTO boghrat_source_id_targets(run_id,ordinal,source_id,source_key) VALUES(?,?,?,?)',[$id,$ordinal,$sourceId,$key]);
@@ -695,7 +695,7 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
   $page=max(1,(int)($in['page']??$r['page_no']));
   $row=max(0,(int)($in['row']??$r['row_no']));
   $stage=preg_replace('/[^a-z0-9_ >:]/','',substr((string)($in['stage']??'unknown'),0,100));
-  $message="بارگذاری در ده ثانیه کامل نشد. انتقال را دستی ادامه دهید. stage=$stage page=$page row=".($row+1);
+  $message="بارگذاری در زمان مجاز کامل نشد. انتقال را دستی ادامه دهید. stage=$stage page=$page row=".($row+1);
   $db->beginTransaction();
   $current=q('SELECT status FROM import_runs WHERE id=? FOR UPDATE',[$id])->fetchColumn();
   if($current!=='running'){$db->commit();response(['ok'=>true,'stop'=>true]);}

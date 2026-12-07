@@ -59,6 +59,7 @@ function timelinePatient(array $identity, array $run,array $route): array {
   q("INSERT INTO patients(fname,lname,phone_cell,national_id,address,notes,created_by) VALUES(?,?,?,?,'','',?)",
       [$first,$last,$mobile,$national?:null,$run['created_by']]);
   $pid=timelineLastId();
+  q('INSERT INTO audit(actor,action,entity) VALUES(?,?,?)',[(int)$run['created_by'],'import_patient_created_native',$pid]);
  }
  // Fill verified fields while preserving values recorded in the native chart.
  $profile['full_name']='';
@@ -510,6 +511,42 @@ function timelineQueueFinance(array $run,array $identity,int $recordId,int $pid,
  return $ref;
 }
 
+// Save only the portrait staged by the verified personal-tab extraction.
+function timelineProfilePhoto(array $photo,int $pid,array &$created): string {
+ global $config;
+ if(q('SELECT 1 FROM patient_profile_photos WHERE pid=? FOR UPDATE',[$pid])->fetchColumn())return '';
+ $status=$photo['status']??'absent';
+ if($status==='absent')return '';
+ if($status==='warning'){
+  $code=$photo['code']??'';
+  return in_array($code,['profile_photo_ambiguous','profile_photo_not_ready','profile_photo_format','profile_photo_size','profile_photo_download'],true)?$code:'profile_photo_download';
+ }
+ if($status!=='ready')return 'profile_photo_invalid';
+ $root=realpath($config['storage'].'/importer/media/tmp');
+ $temp=realpath((string)($photo['temp_path']??''));
+ if(!$root||!$temp||!str_starts_with($temp,$root.DIRECTORY_SEPARATOR)||!is_file($temp))return 'profile_photo_invalid';
+ $size=filesize($temp);
+ if(!$size||$size>10*1024*1024)return 'profile_photo_size';
+ $sha=(string)($photo['sha256']??'');
+ if(!preg_match('/^[a-f0-9]{64}$/D',$sha)||!hash_equals($sha,(string)hash_file('sha256',$temp)))return 'profile_photo_invalid';
+ $mime=(new finfo(FILEINFO_MIME_TYPE))->file($temp);
+ $extensions=['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp'];
+ if(!isset($extensions[$mime]))return 'profile_photo_format';
+ $dim=@getimagesize($temp);
+ if(!$dim||$dim[0]<1||$dim[1]<1||$dim[0]>5000||$dim[1]>5000||$dim[0]*$dim[1]>16000000)return 'profile_photo_dimensions';
+ if(disk_free_space($config['storage'])-$size<536870912)return 'profile_photo_storage';
+ $dir=$config['storage'].'/patient-photos';
+ if(!is_dir($dir)&&!@mkdir($dir,0700,true)&&!is_dir($dir))return 'profile_photo_storage';
+ $name=bin2hex(random_bytes(24)).'.'.$extensions[$mime];
+ $dest=$dir.'/'.$name;
+ if(!@copy($temp,$dest)){@unlink($dest);return 'profile_photo_storage';}
+ if(!@chmod($dest,0600)){@unlink($dest);return 'profile_photo_storage';}
+ $created[]=$dest;
+ // The patient and identity are already bound inside timelineSave's transaction.
+ q('INSERT INTO patient_profile_photos(pid,storage_name,mime) VALUES(?,?,?)',[$pid,$name,$mime]);
+ return 'profile_photo_saved';
+}
+
 function timelineSave(array $input,int $runId): array {
  global $db,$config;
  $created=[];
@@ -570,8 +607,11 @@ function timelineSave(array $input,int $runId): array {
                              (int)$identity['page'],(int)$identity['row']);
   timelineRequire($route['key']===$identity['source_key'],'patient_identity_conflict');
   }
+  if($idMode)timelineRequire(importPatientAutoEnabled(),'auto_register_required');
   [$recordId,$pid,$existed]=timelinePatient($identity,$run,$route);
   if($idMode)sourceIdBind($run,$target['source_id'],$recordId,$pid);
+  $photoCode=timelineProfilePhoto(is_array($input['profile_photo']??null)?$input['profile_photo']:[],$pid,$created);
+  if($photoCode!=='')q('INSERT INTO import_events(run_id,code,page_no,row_no) VALUES(?,?,?,?)',[$runId,$photoCode,$identity['page'],$identity['row']]);
   $case=q('SELECT case_ref,record_id,pid,status,diagnostic FROM import_finance_reviews
      WHERE account_key=? AND source_key=? FOR UPDATE',[$run['account_key'],$identity['source_key']])->fetch();
   if($case){

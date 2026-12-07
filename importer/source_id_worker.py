@@ -262,22 +262,24 @@ def live_record(w,page,c,storage,r,n,ids,target):
 def run(w,page,c,storage,r):
     state=bridge_ok(w,'source_id_live_init')
     count=int(state['count'])
-    if count<1 or count!=int(r['total_limit']):raise w.Stop('source_id_target_count','blocked')
-    # A pass starts at the top to find newly inserted IDs and any IDs that
-    # shifted backwards. Each page is registered immediately before transfer.
+    if count<0 or count!=int(r['total_limit']):raise w.Stop('source_id_target_count','blocked')
+    # Zero is unlimited. Never declare success simply because a numeric bound
+    # was reached; unlimited mode needs a verified end and a complete target set.
     attempted=set()
-    limit_pages=(count+9)//10+max(3,(count+99)//100)
+    limit_pages=(count+9)//10+max(3,(count+99)//100) if count else 100000
+    def done(stats,end=False):
+        captured=int(stats['captured']); completed=int(stats['completed'])
+        return (count>0 and completed==count) or (end and captured==completed and int(stats['held'])==0 and int(stats['pending'])==0)
     for scan in range(2):
         before=bridge_ok(w,'source_id_live_progress')['progress']
-        if int(before['completed'])==count:raise w.Stop('source_id_target_complete','complete')
+        if done(before):raise w.Stop('source_id_target_complete','complete')
+        end=False; moving=False
         for n in range(1,limit_pages+1):
             w.require_running()
-            try:
-                ids=live_list(w,page,n)
+            try:ids=live_list(w,page,n)
             except w.Stop as exc:
-                if exc.code=='end_of_list':break
+                if exc.code=='end_of_list':end=True;break
                 raise
-            # Reconcile a changing page, not a frozen previous snapshot.
             for revision in range(4):
                 result=bridge_ok(w,'source_id_live_page',page=n,ids=list(ids))
                 print('Source ID live page: page=%d visible=%d admitted=%d'%(n,len(ids),int(result['captured'])),flush=True)
@@ -297,13 +299,16 @@ def run(w,page,c,storage,r):
                     if not w._open_reception(page,c,allow_login_redirect=True):raise w.Stop('session_expired','blocked')
                     ids=live_list(w,page,n)
             else:
+                moving=True
                 print('Source ID page still moving: page=%d; revisit in second pass'%n,flush=True)
             stats=bridge_ok(w,'source_id_live_progress')['progress']
-            if int(stats['completed'])==count:raise w.Stop('source_id_target_complete','complete')
-            if int(stats['captured'])==count and len(attempted)>=count:
+            if done(stats):raise w.Stop('source_id_target_complete','complete')
+            if count and int(stats['captured'])==count and len(attempted)>=count:
                 raise w.Stop('source_id_review_pending','blocked')
         after=bridge_ok(w,'source_id_live_progress')['progress']
-        if int(after['captured'])==count and len(attempted)>=count:break
+        if scan==1 and end and not moving and done(after,True):
+            raise w.Stop('source_id_target_complete','complete')
+        if count and int(after['captured'])==count and len(attempted)>=count:break
     final=bridge_ok(w,'source_id_live_progress')['progress']
-    if int(final['completed'])==count:raise w.Stop('source_id_target_complete','complete')
+    if done(final):raise w.Stop('source_id_target_complete','complete')
     raise w.Stop('source_id_review_pending','blocked')

@@ -66,3 +66,5 @@ fullscreen.addEventListener('click', async () => {
     }
 });
 window.addEventListener('pagehide', () => client?.disconnect());
+
+if(panel.dataset.autoconnect==='1')toggle.click();

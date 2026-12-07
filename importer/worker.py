@@ -45,6 +45,7 @@ def visible_block(page,signing_in=False,allow_default_otp=False):
  return text
 
 READINESS_SECONDS=10
+PERSONAL_TAB_READINESS_SECONDS=15
 _BUSY='md-progress-linear,md-progress-circular,[role="progressbar"],[aria-busy="true"],.loading,.spinner,.skeleton,[data-loading="true"]'
 _PLACEHOLDER=re.compile(r'\{\{|در حال بارگذاری|لطفا[ً]? صبر کنید|\bloading(?:\b|…) |^\s*(?:loading[. …]*|[. …-]+)\s*$',re.I|re.M)
 _LOCATION=(1,0)
@@ -61,7 +62,7 @@ class ReadinessTimeout(Stop):
 class Readiness:
  def __init__(self,stage,number=None,index=None):
   self.error=ReadinessTimeout(stage,number,index)
-  self.end=time.monotonic()+READINESS_SECONDS
+  self.end=time.monotonic()+(PERSONAL_TAB_READINESS_SECONDS if stage=='personal_tab' else READINESS_SECONDS)
 
  def remaining(self):
   remaining=self.end-time.monotonic()
@@ -747,7 +748,7 @@ def _loaded_visible_image_bytes(page,url):
  response=entry[0].get(url)
  if response is None:return None
  visible=page.evaluate(r"""url=>{
-  const roots=[...document.querySelectorAll('[data-masiha-gallery-root="1"],[data-masiha-visit-root="1"],[data-masiha-doc-root="1"]')];
+  const roots=[...document.querySelectorAll('[data-masiha-gallery-root="1"],[data-masiha-visit-root="1"],[data-masiha-doc-root="1"],[data-masiha-profile-photo-root="1"]')];
   return roots.some(root=>[...root.querySelectorAll('img')].some(e=>{
    const r=e.getBoundingClientRect();
    return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden'&&e.complete&&e.naturalWidth>0&&(e.currentSrc||e.src)===url;
@@ -781,7 +782,7 @@ def _visible_media_bytes(page,raw_url,source_url):
   try:
    result=page.evaluate(r"""async ({url,max})=>{
     const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden';};
-    const roots=[...document.querySelectorAll('[data-masiha-gallery-root="1"],[data-masiha-visit-root="1"],[data-masiha-doc-root="1"],[data-masiha-section-download="1"],[data-masiha-gallery-original="1"]')];
+    const roots=[...document.querySelectorAll('[data-masiha-gallery-root="1"],[data-masiha-visit-root="1"],[data-masiha-doc-root="1"],[data-masiha-profile-photo-root="1"],[data-masiha-section-download="1"],[data-masiha-gallery-original="1"]')];
     const found=roots.some(root=>[root,...root.querySelectorAll('img,a[href]')].some(e=>visible(e)&&(
      e.tagName==='IMG'?(e.currentSrc===url||e.src===url):(e.href===url&&(e.hasAttribute('download')||e.dataset.masihaGalleryOriginal==='1'||/دانلود|download/i.test((e.innerText||'')+' '+(e.title||'')+' '+(e.getAttribute('aria-label')||'')))))));
     if(!found)return {error:'media_not_visible'};
@@ -820,6 +821,40 @@ def _visible_media_bytes(page,raw_url,source_url):
  finally:
   if hasattr(response,'dispose'):response.dispose()
  return data,identity,original
+
+def _stage_profile_photo(page,panel,source_url,directory):
+ # Only the personal-tab portrait observed in the authenticated profile.
+ # No other image from forms, visits or the EHR is eligible.
+ img=panel.locator('div.pipe2x > img:visible')
+ if img.count()==0:return {'status':'absent'}
+ if img.count()!=1:return {'status':'warning','code':'profile_photo_ambiguous'}
+ try:
+  info=img.evaluate(r'''e=>({url:e.currentSrc||e.src||'',round:getComputedStyle(e).borderRadius==='50%'})''')
+  if not info['round']:return {'status':'warning','code':'profile_photo_ambiguous'}
+  raw=info['url']
+  if not raw:return {'status':'warning','code':'profile_photo_not_ready'}
+  if re.search(r'(?:^|[/_-])(?:placeholder|default[-_]?avatar|no[-_]?image|anonymous)(?:[./_-]|$)',urlsplit(raw).path,re.I):
+   return {'status':'absent'}
+  panel.evaluate("(e)=>e.setAttribute('data-masiha-profile-photo-root','1')")
+  data,_,_=_visible_media_bytes(page,raw,source_url)
+  mime=sniff_image_mime(data)
+  if mime not in ('image/jpeg','image/png','image/webp'):
+   return {'status':'warning','code':'profile_photo_format'}
+  if not 0<len(data)<=10*1024*1024:return {'status':'warning','code':'profile_photo_size'}
+  path=pathlib.Path(directory)/('portrait-'+uuid.uuid4().hex+'.part')
+  fd=os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+  with os.fdopen(fd,'wb') as f:f.write(data)
+  return {'status':'ready','temp_path':str(path),'sha256':hashlib.sha256(data).hexdigest()}
+ except (Stop,MediaError) as exc:
+  if isinstance(exc,Stop) and exc.status!='error':raise
+  if exc.code=='media_svg_placeholder':return {'status':'absent'}
+  return {'status':'warning','code':'profile_photo_download'}
+ except Exception:
+  return {'status':'warning','code':'profile_photo_download'}
+ finally:
+  try:panel.evaluate("(e)=>e.removeAttribute('data-masiha-profile-photo-root')")
+  except Exception:pass
+
 
 def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,storage,scope,event_no,appointment_code,source_date,index,appointment_identity=''):
  require_running()
@@ -1771,6 +1806,8 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
    verify_open_profile(p,personal)
   else:
    p,personal=verified_profile()
+  require_running()
+  profile_photo=_stage_profile_photo(page,p,c['source_url'],staged)
   history_first=_profile_tab(p,'سوابق ویزیت و پرداخت','history')
   for name in ['نمایش بدهی لحظه ای','نمایش جزئیات']:
    box=p.get_by_role('checkbox',name=name,exact=True)
@@ -1941,7 +1978,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
    review_args['identity_review']={field:review[field] for field in ('source_key','revision','version','row_key')}
   saved=bridge('timeline_save',run_id=RUN,identity=identity,appointments=appointments,
                transactions=summary['transactions'],snapshot=summary['financial_summary'],
-               forms=record['form_fields'],files=files,revisit=revisit,
+               forms=record['form_fields'],files=files,revisit=revisit,profile_photo=profile_photo,
                history_finance_mismatch=history_finance_mismatch,**review_args)
   if saved.get('stop'):raise Stop('operator_pause','paused')
   if saved.get('finance_pending'):
@@ -2474,6 +2511,7 @@ def main():
   try:
    page=_start_reception_session(context,c)
    c.pop('password',None)
+   _begin_image_capture(page,c['source_url'])
    try:
     if cfg.get('source_id_mode') is True:
      import source_id_worker,sys

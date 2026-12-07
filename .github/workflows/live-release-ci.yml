@@ -2,7 +2,7 @@ name: Live engine fresh-install validation
 on:
   push:
     branches:
-      - release/live-engine-candidate
+      - main
   pull_request:
     branches:
       - main
@@ -37,6 +37,9 @@ jobs:
             echo 'Unconfigured browser must not auto-start'; exit 1
           fi
           sudo systemctl show masiha-importer.service --property=Environment --value | grep -F 'MASIHA_REQUIRE_SOURCE_ID=1'
+          sudo systemctl show masiha-importer.service --property=ReadWritePaths --value | grep -F '/var/lib/masiha-clinic/patient-photos'
+          test "$(sudo stat -c '%a %U:%G' /var/lib/masiha-clinic/patient-photos)" = '700 www-data:www-data'
+          sudo systemd-run --quiet --wait --pipe --collect -p User=www-data -p Group=www-data -p ProtectSystem=strict -p 'ReadWritePaths=/var/lib/masiha-clinic/importer /var/lib/masiha-clinic/patient-photos /tmp' /usr/bin/test -w /var/lib/masiha-clinic/patient-photos
           test "$(sudo stat -c '%a' /etc/masiha-clinic/install.json)" = 600
           test "$(sudo stat -c '%a' /etc/masiha-clinic/config.php)" = 640
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/imports/browser/socket)" = 403
