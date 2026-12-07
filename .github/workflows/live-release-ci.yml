@@ -1,0 +1,47 @@
+name: Live engine fresh-install validation
+on:
+  push:
+    branches:
+      - release/live-engine-candidate
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fresh-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate schema packaging and shell syntax
+        run: |
+          python3 tests/live_release.py
+          bash -n setup.sh
+          find deploy -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          python3 -m py_compile importer/*.py deploy/init.py
+      - name: Install on the disposable runner (no external account)
+        run: sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+      - name: Validate PHP syntax
+        run: find app public deploy importer -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Confirm empty operational data and service configuration
+        run: |
+          sudo python3 tests/live_release.py --installed
+          curl -fsS http://127.0.0.1/health
+          sudo nginx -t
+          for unit in mariadb nginx php8.3-fpm masiha-importer.timer masiha-browser-display.service masiha-browser-vnc.service masiha-browser-web.service; do
+            sudo systemctl is-active "$unit"
+          done
+          if sudo systemctl is-active --quiet masiha-manual-browser.service; then
+            echo 'Unconfigured browser must not auto-start'; exit 1
+          fi
+          sudo systemctl show masiha-importer.service --property=Environment --value | grep -F 'MASIHA_REQUIRE_SOURCE_ID=1'
+          test "$(sudo stat -c '%a' /etc/masiha-clinic/install.json)" = 600
+          test "$(sudo stat -c '%a' /etc/masiha-clinic/config.php)" = 640
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/imports/browser/socket)" = 403
+      - name: Synthetic offline browser and media regressions
+        run: |
+          sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python -m unittest discover -s importer -p 'test_media.py'
+          sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python -m unittest discover -s importer -p 'test_login_mode.py'
+          sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python importer/test_worker_media_ui.py
