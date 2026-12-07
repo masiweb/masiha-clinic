@@ -9,3 +9,63 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# Runtime configuration and credentials (never publish live installation files)
+.env.local
+config.local.php
+config.php
+install.json
+credentials.json
+secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.kdbx
+
+# Browser profiles, cookies, and authentication state
+profile-*/
+chrome-home/
+chrome-config/
+chrome-cache/
+storage_state.json
+storage-state.json
+browser-state.json
+cookies.json
+session.json
+sessions/
+.playwright/
+
+# Patient documents, private runtime state, exports and database backups
+/private/
+/storage/
+/uploads/
+/documents/
+/backups/
+/exports/
+/runtime/
+/data/
+/var/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sql.gz
+*.sql.zst
+*.dump
+*.dump.gz
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+*.gpg
+*.bak*
+# Keep source-controlled schema and migration .sql files; do not add SQL data dumps.
+
+# Local Python environments
+.venv/
+venv/
+.pytest_cache/
