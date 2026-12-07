@@ -31,7 +31,16 @@ function num($key,$min=0,$max=999999999999):int{$s=MasihaOtp::digits((string)($_
 function datevalue($key,$required=false):?string{$v=val($key,16,$required);if($v==='')return null;$d=DateTimeImmutable::createFromFormat('!Y-m-d',$v);if(!$d||$d->format('Y-m-d')!==$v||(int)substr($v,0,4)<1900||(int)substr($v,0,4)>2200)throw new DomainException('تاریخ معتبر وارد کنید.');return $v;}
 function episode($id,$checkForm=true):array{$r=q('SELECT e.*,p.fname,p.lname,p.phone_cell FROM physio_episodes e JOIN patients p ON p.pid=e.pid WHERE e.id=?',[$id])->fetch();if(!$r)throw new DomainException('دوره درمان پیدا نشد.');if(user()){requirePatient($r['pid']);if($checkForm&&(scope('forms.visit')==='none'||(scope('forms.visit')==='own'&&(int)$r['created_by']!==(int)user()['id']))){http_response_code(403);exit('به این فرم دسترسی ندارید.');}}return $r;}
 function totalpaid($id):int{return (int)q('SELECT COALESCE(SUM(amount_toman),0) FROM physio_payments WHERE episode_id=? AND voided=0',[$id])->fetchColumn();}
-function badge($status):string{$map=['active'=>'در حال درمان','completed'=>'تکمیل‌شده','cancelled'=>'لغوشده','scheduled'=>'رزروشده','done'=>'انجام‌شده','absent'=>'عدم مراجعه'];return '<span class="badge '.e($status).'">'.e($map[$status]??$status).'</span>';}
+// Imported appointment states are catalogued by their explicit source label.
+// They have no implied clinical, billing, arrival or booking semantics.
+function sourceAppointmentStatusLabels():array{
+ $out=[];foreach(q("SELECT `key`,value FROM settings WHERE `key` LIKE 'boghrat_appt_status_bg_%'")->fetchAll() as $row){
+  $code=substr($row['key'],strlen('boghrat_appt_status_'));
+  if(preg_match('/^bg_[a-f0-9]{16}$/D',$code))$out[$code]=$row['value'];
+ }return $out;
+}
+function sourceAppointmentStatus(string $code):bool{return preg_match('/^bg_[a-f0-9]{16}$/D',$code)===1;}
+function badge($status):string{$map=['active'=>'در حال درمان','completed'=>'تکمیل‌شده','cancelled'=>'لغوشده','scheduled'=>'رزروشده','done'=>'انجام‌شده','absent'=>'عدم مراجعه'];if(sourceAppointmentStatus((string)$status))$map+=sourceAppointmentStatusLabels();return '<span class="badge '.e($status).'">'.e($map[$status]??$status).'</span>';}
 function flash($text):void{$_SESSION['flash']=$text;}
 function schedulingLock():void{if((int)q("SELECT GET_LOCK('masiha_schedule',5)")->fetchColumn()!==1)throw new DomainException('برنامه در حال به‌روزرسانی است؛ دوباره تلاش کنید.');}
 function schedulingUnlock():void{q("SELECT RELEASE_LOCK('masiha_schedule')");}

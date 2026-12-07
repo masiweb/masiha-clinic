@@ -51,7 +51,7 @@ function receptionAgendaApi(string $path):void {
   if($label){$where[]='(s.label_id=? OR EXISTS(SELECT 1 FROM session_labels sl WHERE sl.session_id=s.id AND sl.label_id=?))';array_push($params,$label,$label);}
   $rows=q("SELECT s.id,s.starts_at,s.ends_at,s.status,s.treatment,s.therapist_id,
                  COALESCE(w.version,0) workflow_version,p.pid,p.fname,p.lname,
-                 COALESCE(u.name,'') therapist_name,COALESCE(w.state,'scheduled') workflow_state,
+                 COALESCE(u.name,'') therapist_name,COALESCE(w.state,CASE WHEN s.status LIKE 'bg_%' THEN s.status WHEN s.status='done' THEN 'visited' WHEN s.status IN ('absent','cancelled') THEN s.status ELSE 'scheduled' END) workflow_state,
                  COALESCE(NULLIF(l.name,''),(SELECT lx.name FROM session_labels sx
                     JOIN labels lx ON lx.id=sx.label_id WHERE sx.session_id=s.id AND lx.deleted=0 ORDER BY lx.name LIMIT 1),'') label_name,
                  COALESCE(l.color,(SELECT lx.color FROM session_labels sx

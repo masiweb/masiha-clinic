@@ -37,7 +37,8 @@ TIMELINE_JS = r"""(root,mark)=>{
       const cs=codes(text(a));
       const times=[...digits(text(a).split('زمان ثبت نوبت')[0]).matchAll(/(?:^|[^\d])([01]?\d|2[0-3])\s*:\s*([0-5]\d)(?!\d)/g)].map(m=>m[1].padStart(2,'0')+':'+m[2]);
       const body=text(a).replace(/‌/g,' ');
-      const statuses=[...new Set(body.match(/ویزیت شده|غایب در مطب|کنسل شده|لغو شده|در انتظار|رزرو شده/g)||[])];
+      const explicit=[...new Set([...body.matchAll(/(?:^|\n)\s*وضعیت\s*[:：]\s*([^\n]{1,80})/g)].map(m=>m[1].trim()).filter(Boolean))];
+      const statuses=explicit.length?explicit:[...new Set(body.match(/ویزیت شده|غایب در مطب|کنسل شده|لغو شده|در انتظار|رزرو شده/g)||[])];
       const field=pattern=>body.match(pattern)?.[1]?.trim()||'';
       const timing=digits(body.split('زمان ثبت نوبت')[0]);
       const range=timing.match(/([01]?\d|2[0-3]):([0-5]\d)\s*(?:تا|–|-)\s*([01]?\d|2[0-3]):([0-5]\d)/);

@@ -24,3 +24,7 @@ For an IP-only test host use `sudo bash setup.sh SERVER_IP --ip-only`. The brows
 ## Boundaries
 
 This is a code release for a new empty server, not an operational database backup. In-place upgrades are not validated. Do not run legacy upgrade scripts on production. The previous release passed clean-install CI; the current commit requires its own CI result. Unlimited traversal was tested with synthetic data; full real-source traversal and the dashboard's destructive reset have not been end-to-end validated. A fresh authorized Boghrat session and transfer must be tested manually. The production server is not modified by publishing this release.
+
+## Appointment status and attachment handling
+
+The fresh schema supports explicit source-specific appointment status codes. Unknown labels are catalogued without assuming clinical or billing semantics; missing status remains a review case. Verified attachment navigation is captured without leaving the chart. Record-local failures enter the review queue. The source-specific status schema migration is included for reference; in-place upgrades still require a separately validated plan.

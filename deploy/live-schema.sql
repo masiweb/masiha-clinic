@@ -1245,7 +1245,7 @@ CREATE TABLE `physio_sessions` (
   `ends_at` datetime DEFAULT NULL,
   `room` varchar(100) NOT NULL,
   `equipment` varchar(100) NOT NULL DEFAULT '',
-  `status` enum('scheduled','done','cancelled','absent') NOT NULL DEFAULT 'scheduled',
+  `status` varchar(20) NOT NULL DEFAULT 'scheduled',
   `turn_state` varchar(20) NOT NULL DEFAULT 'none',
   `turn_updated_at` datetime DEFAULT NULL,
   `pain_before` tinyint(3) unsigned DEFAULT NULL,

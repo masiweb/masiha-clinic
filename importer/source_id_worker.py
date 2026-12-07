@@ -72,7 +72,7 @@ def run_fixed(w,page,c,storage,r):
     hold_codes={'source_id_legacy_review','source_id_national_conflict','source_id_ownership_conflict',
                 'admission_form_review','appointment_items_reconciliation_review','appointment_mapping_review',
                 'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
-                'source_id_profile_unconfirmed','appointment_identity_conflict'}
+                'source_id_profile_unconfirmed','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
     for n in range(first_page,(count+9)//10+1):
         need=min(10,count-(n-1)*10)
         block=bridge_ok(w,'source_id_targets',page=n)['targets']
@@ -183,7 +183,7 @@ def live_list(w,page,n):
 _LIVE_HOLD={'source_id_legacy_review','source_id_national_conflict','source_id_ownership_conflict',
             'admission_form_review','appointment_items_reconciliation_review','appointment_mapping_review',
             'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
-            'source_id_profile_unconfirmed','appointment_identity_conflict'}
+            'source_id_profile_unconfirmed','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
 _LIST_MOVED={'source_id_list_changed','list_changed_resume_review'}
 
 def live_record(w,page,c,storage,r,n,ids,target):
@@ -198,13 +198,24 @@ def live_record(w,page,c,storage,r,n,ids,target):
         return
     if target['finance_status']=='pending' and target['error_code']=='finance_review_pending':return
     loc=dict(ordinal=ordinal,source_id=identifier,page=n,row=index)
+    observed=False
     def recover():
-        if not w._open_reception(page,c,allow_login_redirect=True):
-            raise w.Stop('session_expired','blocked')
-        if live_list(w,page,n)!=ids:raise w.Stop('source_id_list_changed','blocked')
+        try:
+            if not w._open_reception(page,c,allow_login_redirect=True):
+                raise w.Stop('session_expired','blocked')
+            if live_list(w,page,n)!=ids:raise w.Stop('source_id_list_changed','blocked')
+        except w.ReadinessTimeout as exc:
+            # Once a chart is bound, persist the failure before exiting.
+            # If the list itself cannot be recovered, stop safely instead of
+            # restarting the whole chart in a timer loop.
+            if observed:
+                bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_record_recovery')
+            exc.retry_exhausted=True
+            raise
     for attempt in range(4):
         try:
-            if live_list(w,page,n)!=ids:raise w.Stop('source_id_list_changed','blocked')
+            if w.page_number(page)!=n or not w._ready_rows(page) or row_ids(w,page)!=ids:
+                if live_list(w,page,n)!=ids:raise w.Stop('source_id_list_changed','blocked')
             snapshot=w._page_snapshot(page);cells=w._row_cells(page,index)
             # Check the durable status before opening a profile at all.
             current=bridge_ok(w,'source_id_live_page',page=n,ids=list(ids))['targets']
@@ -220,6 +231,7 @@ def live_record(w,page,c,storage,r,n,ids,target):
             row.evaluate("(row, marker) => row.setAttribute('data-masiha-verified-row', marker)",marker)
             bound=w.patient_rows(page).and_(page.locator(f'[data-masiha-verified-row="{marker}"]'))
             if bound.count()!=1 or row.and_(bound).count()!=1:raise w.Stop('source_id_list_changed','blocked')
+            phase_start=w.time.monotonic()
             p,personal,_=w._read_profile_tabs(page,index,cells,open_history=False,complete_menu=True,row=bound)
             check_panel(w,p,identifier)
             profile=w._mobile_profile(personal,cells)
@@ -228,6 +240,7 @@ def live_record(w,page,c,storage,r,n,ids,target):
             check_row(w,page,index,proof)
             if not profile:raise w.Stop('source_id_profile_unconfirmed','blocked')
             bridge_ok(w,'source_id_observe',**loc,profile=profile,row_hash=proof['row_hash'])
+            observed=True
             w.checkpoint('checkpoint_begin',canonical,n,index,revisit)
             while True:
                 quota=w.bridge('reserve',run_id=w.RUN,source_key=canonical)
@@ -237,13 +250,19 @@ def live_record(w,page,c,storage,r,n,ids,target):
                 w.time.sleep(1)
             check_row(w,page,index,proof)
             print('Source ID import: page=%d row=%d ordinal=%d attempt=%d'%(n,index+1,ordinal,attempt+1),flush=True)
+            prepared=w.time.monotonic()
             error=w.import_record(page,c,storage,n,index,cells,revisit,proof=proof,expected_page=snapshot,prepared_profile=(p,personal,marker))
+            print('Source ID timing: prepare=%.2fs extraction_save=%.2fs'%(prepared-phase_start,w.time.monotonic()-prepared),flush=True)
             if error and error!='finance_review_pending':raise w.Stop(error,'blocked')
             print('Source ID result: ordinal=%d status=%s'%(ordinal,error or 'complete'),flush=True)
             return
         except (w.ReadinessTimeout,BrowserTimeout) as exc:
             if attempt==3 or getattr(exc,'local_retry_exhausted',False):
-                if not record_timeout(exc):raise
+                if not record_timeout(exc):
+                    if observed and isinstance(exc,w.ReadinessTimeout):
+                        bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_record_recovery')
+                        exc.retry_exhausted=True
+                    raise
                 code='readiness_timeout_'+re.sub(r'[^a-z0-9_]','_',exc.stage.lower())[:60]
                 bridge_ok(w,'source_id_hold',**loc,error_code=code)
                 print('Source ID review: ordinal=%d code=%s'%(ordinal,code),flush=True)

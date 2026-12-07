@@ -1588,9 +1588,110 @@ def _redirect_chain(request):
   request=request.redirected_from
 
 
+def _stage_attachment(data,name,date,code,appointment_date,directory):
+ from tempfile import NamedTemporaryFile
+ if not data or len(data)>_ATTACHMENT_LIMIT:raise Stop('attachment_bytes_invalid','blocked')
+ with NamedTemporaryFile(dir=directory,delete=False) as staged:
+  staged.write(data)
+ return {'temp_path':staged.name,'sha256':hashlib.sha256(data).hexdigest(),
+         'name':name,'date':date,'code':code,'appointment_date':appointment_date}
+
+
+def _direct_attachment(page,control,href,source_url):
+ # Use only the exact visible href of a recognized attachment, never an
+ # inferred URL or hidden API. GET does not navigate the reception tab.
+ if not href.startswith('https://') or boghrat_host(page.url)!='app.boghrat.com':return None
+ path=urlsplit(href).path
+ if not control.evaluate(r'''e=>e.tagName==='A'&&!!e.getClientRects().length&&
+    (e.hasAttribute('download')||e.hasAttribute('data-masiha-timeline-file')||/\.(pdf|jpe?g|png|webp|gif|tiff?|bmp|docx?|xlsx?|pptx?)$/i.test(new URL(e.href).pathname))'''):return None
+ _attachment_url(href,source_url)
+ from email.message import Message
+ try:response=_fetch_approved_media(page,href,source_url)
+ except Stop as exc:
+  if exc.code in ('media_download_failed','media_http_error','media_not_found','media_access_denied','media_link_expired','media_signature_mismatch'):return None
+  raise
+ try:
+  if response.status!=200:return None
+  size=response.headers.get('content-length','')
+  if size.isdecimal() and int(size)>_ATTACHMENT_LIMIT:raise Stop('media_file_too_large','blocked')
+  data=response.body()
+  if not data or len(data)>_ATTACHMENT_LIMIT:raise Stop('attachment_bytes_invalid','blocked')
+  # HTML/XML error pages must not be staged as documents. Office containers
+  # are recognized here only by signature; native PHP still verifies MIME.
+  try:sniff_image_mime(data)
+  except MediaError:
+   if not data.startswith((b'PK\x03\x04',b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')):return None
+  headers=Message()
+  headers['Content-Disposition']=response.headers.get('content-disposition','')
+  name=headers.get_filename() or unquote(path.rsplit('/',1)[-1])
+  return data,name
+ finally:
+  if hasattr(response,'dispose'):response.dispose()
+
+
+def _attachment_payload(response,url):
+ # Accept only actual document bytes; native storage performs independent MIME
+ # validation. Do not treat an HTML login page or XML error as a document.
+ from email.message import Message
+ if response.status!=200:return None
+ size=response.headers.get('content-length','')
+ if size.isdecimal() and int(size)>_ATTACHMENT_LIMIT:raise Stop('media_file_too_large','blocked')
+ data=response.body()
+ if not data or len(data)>_ATTACHMENT_LIMIT:raise Stop('attachment_bytes_invalid','blocked')
+ try:sniff_image_mime(data)
+ except MediaError:
+  if not data.startswith((b'PK\x03\x04',b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')):return None
+ headers=Message()
+ headers['Content-Disposition']=response.headers.get('content-disposition','')
+ name=headers.get_filename() or unquote(urlsplit(url).path.rsplit('/',1)[-1])
+ return data,name or 'attachment'
+
+
+def _capture_attachment_navigation(page,source_url,route,captured,errors):
+ # Intercept only the real, main-frame GET initiated by the visible download
+ # control. Keep the existing document by fulfilling the navigation with 204
+ # after obtaining original bytes. No guessed URLs and no source writes.
+ request=route.request
+ try:owned=request.is_navigation_request() and request.frame==page.main_frame
+ except Exception:owned=False
+ if not owned or request.method!='GET' or not request.url.startswith('https://'):
+  route.fallback();return
+ if captured:
+  route.abort();errors.append('timeline_download_unconfirmed');return
+ response=None;followed=None;settled=False
+ try:
+  _attachment_url(request.url,source_url)
+  response=route.fetch(max_redirects=0,timeout=12000)
+  if response.status in (301,302,303,307,308):
+   location=response.headers.get('location')
+   if not location:raise Stop('media_redirect_missing_location','blocked')
+   destination=normalized_media_url(urljoin(request.url,location),source_url)
+   followed=_fetch_approved_media(page,destination,source_url)
+  final=followed or response
+  payload=_attachment_payload(final,final.url)
+  if payload is None:
+   # Do not intercept non-file responses as successes. Let the existing
+   # verified restoration path handle normal navigation.
+   route.fulfill(response=response);settled=True;return
+  route.fulfill(status=204,body='');settled=True
+  captured.append(payload)
+  print('Attachment: navigation captured; chart retained',flush=True)
+ except (Stop,MediaError) as exc:
+  errors.append(exc.code)
+ except Exception:
+  errors.append('timeline_download_unconfirmed')
+ finally:
+  if not settled:
+   try:route.abort()
+   except Exception:pass
+  for result in (followed,response):
+   if result is not None:
+    try:result.dispose()
+    except Exception:pass
+
+
 def _timeline_file(page,control,date,code,source_url,directory,appointment_date='',*,restore):
  from playwright.sync_api import Error as BrowserError
- from tempfile import NamedTemporaryFile
  require_running()
  if not date:raise Stop('attachment_date_unconfirmed','blocked')
  deadline=Readiness('attachment_control')
@@ -1615,9 +1716,13 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
  if not clean:raise Stop('attachment_source_edits_unconfirmed','blocked')
  if href and not href.startswith('javascript:') and href.split('#')[0]!=page.url.split('#')[0]:
   _attachment_url(href,source_url)
+  direct=_direct_attachment(page,control,href,source_url)
+  if direct is not None:
+   print('Attachment: direct visible link; chart retained',flush=True)
+   return _stage_attachment(*direct,date,code,appointment_date,directory)
 
  context=page.context
- downloads=[];responses=[];popups=[];navigations=[]
+ downloads=[];responses=[];popups=[];navigations=[];captured=[];capture_errors=[]
  left=False
  waiting=True
  unexpected_dialog=False
@@ -1652,11 +1757,16 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
  _guard_source_dialogs(page)
  for emitter,event,listener in scope:emitter.on(event,listener)
  _SOURCE_DIALOGS[page]=dialog
+ def capture_route(route):
+  _capture_attachment_navigation(page,source_url,route,captured,capture_errors)
+ page.route('**/*',capture_route)
  try:
   control.click(timeout=min(5000,_ATTACHMENT_EVENT_MS),no_wait_after=True)
   def completed():
-   if unexpected_dialog or len(downloads)>1 or len(popups)>1:
+   if capture_errors:raise Stop(capture_errors[0],'blocked')
+   if unexpected_dialog or len(downloads)>1 or len(popups)>1 or len(captured)>1:
     raise Stop('timeline_download_unconfirmed','blocked')
+   if captured:return None,None
    if downloads:return downloads[0],None
    for response in responses:
     try:frame=response.request.frame
@@ -1670,7 +1780,9 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
    page.wait_for_timeout(40)
   waiting=False
   download,response=outcome
-  if download:
+  if captured:
+   data,name=captured[0]
+  elif download:
    try:
     _attachment_url(download.url,source_url)
     path=_attachment_operation(download.path)
@@ -1688,22 +1800,25 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
  except (BrowserError,TimeoutError,OSError) as exc:
   raise Stop('timeline_download_unconfirmed') from exc
  finally:
+  page.unroute('**/*',capture_route)
   _SOURCE_DIALOGS[page]=None
   for emitter,event,listener in scope:emitter.remove_listener(event,listener)
   for tab in popups:
    tab.remove_listener('download',downloaded)
    if not tab.is_closed():tab.close()
   if navigations:
-   restore(position)
+   print('Attachment: main tab navigated; restoring verified chart',flush=True)
+   try:restore(position)
+   except ReadinessTimeout as exc:
+    # Preserve the fact that a verified chart was interrupted by a download.
+    # Treat this as a record-specific failure, not a fresh global page timeout.
+    failure=ReadinessTimeout('attachment_restore_'+exc.stage,exc.number,exc.index)
+    failure.local_retry_exhausted=True
+    raise failure from exc
   if popups or navigations:page.bring_to_front()
 
- if not data or len(data)>_ATTACHMENT_LIMIT:raise Stop('attachment_bytes_invalid','blocked')
- # The native transaction verifies the staged SHA-256 and MIME using libmagic
- # before linking anything. Keep the original payload, including Office formats.
- with NamedTemporaryFile(dir=directory,delete=False) as staged:
-  staged.write(data)
- return {'temp_path':staged.name,'sha256':hashlib.sha256(data).hexdigest(),
-         'name':name,'date':date,'code':code,'appointment_date':appointment_date}
+ # Native PHP independently verifies SHA-256, MIME and ownership.
+ return _stage_attachment(data,name,date,code,appointment_date,directory)
 
 
 def _attachment_markers(controls):
@@ -1933,8 +2048,32 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
         _attachment_markers(controls)!=markers or locator.count()!=1):
      raise Stop('timeline_position_unconfirmed','blocked')
     _restore_attachment_position(locator,position)
-   file=_timeline_file(page,locator,item['date'],item['appointment_code'],
-                       c['source_url'],staged,item['appointment_date'],restore=restore_timeline)
+   for attachment_attempt in range(3):
+    try:
+     file=_timeline_file(page,locator,item['date'],item['appointment_code'],
+                         c['source_url'],staged,item['appointment_date'],restore=restore_timeline)
+     break
+    except (ReadinessTimeout,Stop) as exc:
+     if not source_id_proof or getattr(exc,'local_retry_exhausted',False):raise
+     if not (isinstance(exc,ReadinessTimeout) or _can_retry_record(exc)):raise
+     # Only retry while the same chart, list and attachment control remain proven.
+     # An unsafe or failed restoration is queued, not silently skipped.
+     try:
+      check_panel(module,ehr,source_id_proof['source_id'])
+      assert_list()
+      if locator.count()!=1 or _attachment_markers(controls)!=markers:
+       raise Stop('timeline_position_unconfirmed','blocked')
+     except Stop as verify_error:
+      if verify_error.code in ('operator_pause','session_expired'):raise
+      failure=ReadinessTimeout('attachment_position_unconfirmed',number,index)
+      failure.local_retry_exhausted=True
+      raise failure from exc
+     if attachment_attempt==2:
+      failure=ReadinessTimeout('attachment_download_exhausted',number,index)
+      failure.local_retry_exhausted=True
+      raise failure from exc
+     print('Attachment local retry: attempt='+str(attachment_attempt+2),flush=True)
+     wait_to_retry()
    content_key=(file['sha256'],item['date'],item['appointment_date'])
    basis=item.get('assignment_basis')
    if basis=='last_appointment_policy':

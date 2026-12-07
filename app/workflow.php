@@ -15,7 +15,7 @@ function episodeCompletionNotice(int $id):void{
  elseif($progress['done']===9)echo '<p class="notice" role="status">۹ جلسه این دوره انجام شده است؛ جلسه انجام‌شدهٔ بعدی، جلسه دهم خواهد بود.</p>';
 }
 
-function workflowLabels():array{return ['scheduled'=>'نوبت ثبت‌شده','referred'=>'ارجاعی','waiting'=>'منتظر','in_service'=>'در حال ویزیت','visited'=>'ویزیت‌شده','discharged'=>'ترخیصی','absent'=>'غایب','cancelled'=>'کنسلی'];}
+function workflowLabels():array{return ['scheduled'=>'نوبت ثبت‌شده','referred'=>'ارجاعی','waiting'=>'منتظر','in_service'=>'در حال ویزیت','visited'=>'ویزیت‌شده','discharged'=>'ترخیصی','absent'=>'غایب','cancelled'=>'کنسلی']+sourceAppointmentStatusLabels();}
 
 
 function workflowNextStates():array{return [
@@ -24,9 +24,10 @@ function workflowNextStates():array{return [
  'waiting'=>['referred','in_service','visited','cancelled'],
  'in_service'=>['visited'], 'visited'=>['discharged'],
  'discharged'=>[], 'absent'=>[], 'cancelled'=>[]
-];}
+]+array_fill_keys(array_keys(sourceAppointmentStatusLabels()),[]);}
 
 function workflowInitialState(array $s):string{
+ if(sourceAppointmentStatus((string)$s['status']))return $s['status'];
  return match($s['status']){'cancelled'=>'cancelled','absent'=>'absent','done'=>'visited',default=>match($s['turn_state']??'none'){'waiting'=>'waiting','called'=>'referred','in_service'=>'in_service',default=>'scheduled'}};
 }
 
@@ -48,6 +49,7 @@ function workflowBooked(int $id,string $source='staff'):void{
 }
 
 function workflowAccess(array $s,bool $clinical=false,bool $patient=false):void{
+ if(sourceAppointmentStatus((string)$s['status']))throw new DomainException('این وضعیت عیناً از بقراط وارد شده و رفتار عملیاتی آن هنوز تعریف نشده است.');
  $pid=(int)q('SELECT pid FROM physio_episodes WHERE id=?',[$s['episode_id']])->fetchColumn();
  if($patient){
   if(user()||!isset($_SESSION['pid'])||(int)$_SESSION['pid']!==$pid||!q("SELECT pid FROM patients WHERE pid=? AND active=1 AND allow_patient_portal='YES'",[$pid])->fetchColumn())throw new DomainException('به این نوبت دسترسی ندارید.');

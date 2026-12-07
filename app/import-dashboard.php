@@ -57,7 +57,7 @@ function importDashboardFragments(array $c):array{
  if($held){
   echo '<section class="panel form-panel">';
   echo '<details class="import-review"><summary>پرونده‌های ناقص این اجرا ('.fa($check['incomplete']).')</summary><div class="table-scroll"><table><thead><tr><th>صفحه</th><th>ردیف</th><th>دلیل</th></tr></thead><tbody>';
-  foreach($held as $h){$code=$h['error_code'];$label=match($code){'readiness_timeout_personal_tab'=>'آماده نشدن اطلاعات شخصی','appointment_identity_conflict'=>'تعارض شناسه نوبت','finance_review_pending'=>'نیازمند بررسی مالی',default=>$code};echo '<tr><td>'.fa($h['page_no']).'</td><td>'.fa(importGlobalRowNumber((int)$h['page_no'],(int)$h['row_no'])).'</td><td>'.e($label).'</td></tr>';}
+  foreach($held as $h){$code=$h['error_code'];$label=match($code){'readiness_timeout_personal_tab'=>'آماده نشدن اطلاعات شخصی','readiness_timeout_record_recovery'=>'بازیابی فهرست پس از پرونده ناموفق','readiness_timeout_attachment_download_exhausted'=>'دریافت پیوست پس از تلاش مجدد ناموفق','appointment_identity_conflict'=>'تعارض شناسه نوبت','appointment_status_unconfirmed'=>'وضعیت نوبت در بقراط قابل تأیید نیست','appointment_practitioner_unconfirmed'=>'درمانگر نوبت قابل تأیید نیست','appointment_evidence_conflict'=>'تعارض اطلاعات نوبت','finance_review_pending'=>'نیازمند بررسی مالی',default=>$code};echo '<tr><td>'.fa($h['page_no']).'</td><td>'.fa(importGlobalRowNumber((int)$h['page_no'],(int)$h['row_no'])).'</td><td>'.e($label).'</td></tr>';}
   echo '</tbody></table></div></details></section>';
  }
  $parts['held']=ob_get_clean();

@@ -29,7 +29,7 @@ function appointmentWhere(array $f,bool $withState=true):array{
  $where=['s.starts_at>=?','s.starts_at<DATE_ADD(?,INTERVAL 1 DAY)',patientScope('p')];$a=[$f['from'],$f['to']];
  foreach(['therapist'=>'s.therapist_id','clinic'=>'s.clinic_id','visit_type'=>'s.visit_type_id','service'=>'s.service_id'] as $k=>$col)if($f[$k]){$where[]="$col=?";$a[]=$f[$k];}
  if($f['room']!==''){$where[]='s.room=?';$a[]=$f['room'];}
- if($withState&&$f['state']!==''){$where[]='w.state=?';$a[]=$f['state'];}
+ if($withState&&$f['state']!==''){$where[]="COALESCE(w.state,CASE WHEN s.status LIKE 'bg_%' THEN s.status WHEN s.status='done' THEN 'visited' WHEN s.status IN ('absent','cancelled') THEN s.status ELSE 'scheduled' END)=?";$a[]=$f['state'];}
  if($f['label']){$where[]='(s.label_id=? OR EXISTS(SELECT 1 FROM session_labels sl WHERE sl.session_id=s.id AND sl.label_id=?))';$a[]=$f['label'];$a[]=$f['label'];}
  if($f['hashtag']){$where[]='EXISTS(SELECT 1 FROM session_hashtags sh WHERE sh.session_id=s.id AND sh.hashtag_id=?)';$a[]=$f['hashtag'];}
  if($f['diagnosis']){
@@ -75,7 +75,7 @@ function appointmentResults(array $f,int $page=1):array{
  $count=(int)q('SELECT COUNT(*)'.$join.'WHERE '.$where,$a)->fetchColumn();$page=max(1,min($page,max(1,(int)ceil($count/50))));
  $rows=q("SELECT s.*,p.pid,p.fname,p.lname,ep.diagnosis legacy_diagnosis,w.state workflow_state,COALESCE(w.version,0) workflow_version,u.name therapist_name,vt.name visit_type_name,c.name clinic_name".$join."LEFT JOIN staff u ON u.id=s.therapist_id LEFT JOIN visit_types vt ON vt.id=s.visit_type_id LEFT JOIN clinics c ON c.id=s.clinic_id WHERE $where ORDER BY s.starts_at,s.id LIMIT 50 OFFSET ".(($page-1)*50),$a)->fetchAll();
  [$allWhere,$allArgs]=appointmentWhere($f,false);
- $stats=q('SELECT COALESCE(w.state,\'scheduled\') state,COUNT(*) n,COUNT(DISTINCT p.pid) patients'.$join.'WHERE '.$allWhere.' GROUP BY COALESCE(w.state,\'scheduled\')',$allArgs)->fetchAll();
+ $stats=q('SELECT COALESCE(w.state,CASE WHEN s.status LIKE \'bg_%\' THEN s.status WHEN s.status=\'done\' THEN \'visited\' WHEN s.status IN (\'absent\',\'cancelled\') THEN s.status ELSE \'scheduled\' END) state,COUNT(*) n,COUNT(DISTINCT p.pid) patients'.$join.'WHERE '.$allWhere.' GROUP BY COALESCE(w.state,CASE WHEN s.status LIKE \'bg_%\' THEN s.status WHEN s.status=\'done\' THEN \'visited\' WHEN s.status IN (\'absent\',\'cancelled\') THEN s.status ELSE \'scheduled\' END)',$allArgs)->fetchAll();
  $patients=(int)q('SELECT COUNT(DISTINCT p.pid)'.$join.'WHERE '.$allWhere,$allArgs)->fetchColumn();
  return compact('rows','count','page','stats','patients');
 }

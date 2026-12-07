@@ -122,14 +122,31 @@ function timelineEpisode(int $pid,string $date,int $actor): int {
  return timelineLastId();
 }
 
+function timelineAppointmentStatus(string $label):string{
+ $label=trim($label);$normalized=preg_replace('/[\s\x{200C}\x{200D}]+/u',' ',str_replace(['ي','ك'],['ی','ک'],$label));
+ $standard=match($normalized){
+  'ویزیت شده'=>'done','غایب در مطب'=>'absent','کنسل شده','لغو شده'=>'cancelled',
+  'رزرو شده','در انتظار'=>'scheduled',default=>''
+ };
+ if($standard!=='')return $standard;
+ if($label==='')return '';
+ // Only a short explicit status label is admissible. Missing status is never
+ // guessed from payment, date, notes or presence of an appointment.
+ timelineRequire(mb_strlen($label)<=80 && preg_match('/^[\p{L}\p{M}\p{Zs}\x{200C}\x{200D}\-]+$/uD',$label)===1,'appointment_status_unconfirmed');
+ $code='bg_'.substr(hash('sha256',$normalized),0,16);$key='boghrat_appt_status_'.$code;
+ q('INSERT IGNORE INTO settings(`key`,value) VALUES(?,?)',[$key,$label]);
+ $stored=setting($key,'');
+ $storedNormalized=preg_replace('/[\s\x{200C}\x{200D}]+/u',' ',str_replace(['ي','ك'],['ی','ک'],trim($stored)));
+ timelineRequire($storedNormalized===$normalized,'appointment_status_unconfirmed');
+ return $code;
+}
+
 function timelineSession(array $event,int $recordId,int $pid,array $run,string $clinicName): array {
  $code=(string)$event['code'];
  timelineRequire(preg_match('/^\d{1,40}$/D',$code)===1,'appointment_identity_conflict');
  $date=timelineDate($event['date']);
- $status=match($event['status']??''){
-  'ویزیت شده'=>'done','غایب در مطب'=>'absent','کنسل شده','لغو شده'=>'cancelled',
-  'رزرو شده','در انتظار'=>'scheduled', default=>''
- };
+ $status=timelineAppointmentStatus((string)($event['status']??''));
+
  $map=q('SELECT record_id,session_id,source_date FROM boghrat_appointment_identity WHERE account_key=? AND appointment_code=? FOR UPDATE',
         [$run['account_key'],$code])->fetch();
  $foreign=q('SELECT 1 FROM import_patient_events e JOIN import_records r ON r.id=e.record_id
