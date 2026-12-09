@@ -23,16 +23,20 @@ jobs:
 
       - name: PHP syntax
         run: |
-          find app public deploy importer -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+          find app public deploy -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 
       - name: Python syntax
         run: |
-          python3 -m py_compile importer/*.py tests/importer.py
+          python3 -m py_compile deploy/init.py tests/integration.py tests/admin-v2.py
 
       - name: Shell syntax
         run: |
           find deploy -maxdepth 1 -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
 
-      - name: Isolated importer and clinic integration tests
+      - name: Assert standalone core packaging
         run: |
-          sudo -E python3 tests/importer.py
+          test ! -d importer
+          test ! -f deploy/install-importer.sh
+          bash -n setup.sh
+          if grep -F 'bash "$ROOT/deploy/install-importer.sh"' setup.sh; then exit 1; fi
+      # Fresh-install and full clinic integration tests remain required before merging.

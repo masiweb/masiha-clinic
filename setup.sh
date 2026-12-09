@@ -79,7 +79,7 @@ python3 "$ROOT/deploy/init.py"
 
 echo '[3/9] Deploying application...'
 install -d -m 755 "$APP"
-for dir in app public deploy importer; do
+for dir in app public deploy; do
   install -d -m 755 "$APP/$dir"
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
@@ -91,8 +91,6 @@ fi
 
 find "$APP/app" "$APP/public" -type d -exec chmod 755 {} +
 find "$APP/app" "$APP/public" -type f -exec chmod 644 {} +
-find "$APP/importer" -type d -exec chmod 755 {} +
-find "$APP/importer" -type f -exec chmod 644 {} +
 
 echo '[4/9] Configuring PHP...'
 cat > /etc/php/8.3/fpm/conf.d/99-masiha.ini <<'INI'
@@ -109,15 +107,13 @@ log_errors=On
 INI
 
 echo '[5/9] Configuring Nginx...'
-install -m 644 "$ROOT/deploy/masiha-import-browser.conf" /etc/nginx/snippets/masiha-import-browser.conf
 sed   -e "s/__DOMAIN__/$TARGET/g"   -e "s/__COOKIE_SECURE__/$COOKIE_SECURE/g"   "$ROOT/deploy/nginx.conf" > /etc/nginx/sites-available/masiha-clinic
 ln -sfn /etc/nginx/sites-available/masiha-clinic /etc/nginx/sites-enabled/masiha-clinic
 rm -f /etc/nginx/sites-enabled/default
 nginx -t
 systemctl reload php8.3-fpm nginx
 
-echo '[6/9] Installing Boghrat importer and Chromium...'
-bash "$ROOT/deploy/install-importer.sh"
+echo '[6/9] Clinic-only installation: separate engine not installed.'
 
 echo '[7/9] Installing backup job...'
 install -m 700 "$ROOT/deploy/backup.sh" /usr/local/sbin/masiha-backup
@@ -141,11 +137,8 @@ echo
 systemctl is-active mariadb
 systemctl is-active php8.3-fpm
 systemctl is-active nginx
-systemctl is-active masiha-importer.timer
 
 echo
-echo 'Boghrat outbound-network preflight:'
-if [[ ${MASIHA_SKIP_SOURCE_PREFLIGHT:-0} != 1 ]]; then bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true; fi
 
 cat <<OUT
 
@@ -155,18 +148,10 @@ Application: /var/www/masiha-clinic
 Private config: /etc/masiha-clinic/config.php
 Initial admin credentials: /etc/masiha-clinic/install.json
 Private storage: /var/lib/masiha-clinic
-Importer service: masiha-importer.service
-Importer timer: masiha-importer.timer
-
-Manual login (after saving Boghrat account and exact clinic in /imports):
-  sudo systemctl start masiha-manual-browser.service
-  Open /imports over HTTPS and use the authenticated browser viewer.
+Importer runtime: separate engine/boghrat branch (not installed).
 
 Test URL:
   http://$TARGET/
-
-Logs:
-  journalctl -fu masiha-importer.service -o cat
 
 To switch this installation to a real domain later:
   sudo bash /var/www/masiha-clinic/deploy/enable-domain.sh clinic.example.com
