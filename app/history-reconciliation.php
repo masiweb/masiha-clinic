@@ -17,7 +17,7 @@ function historyGroups(int $pid):array{
  foreach($rows as $row){
   $code=trim(MasihaOtp::digits($row['appointment_code']));
   if($code===''){if($row['status_code']==='done')$uncoded++;continue;}
-  $key=hash('sha256',json_encode([$row['account_key'],$code],JSON_THROW_ON_ERROR));
+  $key=hash('sha256',json_encode([$row['account_key'],$code,$pid],JSON_THROW_ON_ERROR));
   if(!isset($groups[$key]))$groups[$key]=['source_hash'=>$key,'account'=>$row['account_key'],'code'=>$code,'rows'=>0,'evidence'=>[],'statuses'=>[],'dates'=>[]];
   $g=&$groups[$key];$g['rows']++;$g['statuses'][$row['status_code']]=true;if($row['event_date'])$g['dates'][$row['event_date']]=true;
   $g['evidence'][]=json_encode([$pid,$row['event_date'],trim(MasihaOtp::digits($row['time_text'])),$row['status_code'],(int)$row['therapist_id']],JSON_THROW_ON_ERROR);unset($g);
@@ -26,21 +26,26 @@ function historyGroups(int $pid):array{
  foreach($groups as $key=>&$g){
   $evidence=array_values(array_unique($g['evidence']));sort($evidence,SORT_STRING);$g['evidence_hash']=hash('sha256',json_encode($evidence,JSON_THROW_ON_ERROR));unset($g['evidence']);
   $g['done']=isset($g['statuses']['done']);$g['consistent']=$g['done']&&count($g['statuses'])===1&&count($g['dates'])===1;
-  $g['identity_conflict']=(bool)q('SELECT 1 FROM import_patient_events e JOIN import_records r ON r.id=e.record_id WHERE r.account_key=? AND '.historyCodeSql('e.appointment_code').'=? AND (r.pid IS NULL OR r.pid<>?) LIMIT 1',[$g['account'],$g['code'],$pid])->fetchColumn();
-  $g['link']=$links[$key]??null;
+  $g['identity_conflict']=(bool)q("SELECT 1 FROM boghrat_appointment_identity a
+    JOIN import_records ir ON ir.id=a.record_id JOIN physio_sessions s ON s.id=a.session_id
+    JOIN physio_episodes ep ON ep.id=s.episode_id
+    WHERE a.account_key=? AND a.pid=? AND a.appointment_code=?
+    AND (ir.pid IS NULL OR ir.pid<>a.pid OR ir.account_key<>a.account_key OR ep.pid<>a.pid) LIMIT 1",
+    [$g['account'],$pid,$g['code']])->fetchColumn();
+  $legacy=hash('sha256',json_encode([$g['account'],$g['code']],JSON_THROW_ON_ERROR));
+  $g['link']=$links[$key]??$links[$legacy]??null;
   // Read by source hash as well so reassigned import records cannot silently take over a review.
   $nativeMap=q("SELECT m.session_id FROM boghrat_appointment_identity m
    JOIN physio_sessions s ON s.id=m.session_id JOIN physio_episodes ep ON ep.id=s.episode_id
-   WHERE m.account_key=? AND m.appointment_code=? AND m.source_date IN (SELECT e.event_date FROM import_patient_events e
+   WHERE m.account_key=? AND m.pid=? AND m.appointment_code=? AND m.source_date IN (SELECT e.event_date FROM import_patient_events e
       JOIN import_records ir ON ir.id=e.record_id WHERE ir.account_key=m.account_key AND ir.pid=? AND e.appointment_code=m.appointment_code)
-      AND ep.pid=? AND DATE(s.starts_at)=m.source_date AND s.status='done'",[$g['account'],$g['code'],$pid,$pid])->fetchColumn();
+      AND ep.pid=? AND DATE(s.starts_at)=m.source_date AND s.status='done'",[$g['account'],$pid,$g['code'],$pid,$pid])->fetchColumn();
   if ($nativeMap && $g['consistent'] && !$g['identity_conflict']) {
    $g['link']=['pid'=>$pid,'decision'=>'native','session_id'=>$nativeMap,'version'=>0,'reason'=>'انتقال بومی بقراط'];
    $g['review_valid']=true;
    $g['native_import']=true;
    continue;
   }
-  if(!$g['link'])$g['link']=q('SELECT * FROM visit_history_links WHERE source_hash=?',[$key])->fetch()?:null;
   $g['review_valid']=$g['link']&&(int)$g['link']['pid']===$pid&&hash_equals($g['evidence_hash'],$g['link']['evidence_hash'])&&!$g['identity_conflict'];
   if($g['review_valid']&&$g['link']['decision']==='native'){
    $native=q('SELECT s.status,ep.pid FROM physio_sessions s JOIN physio_episodes ep ON ep.id=s.episode_id WHERE s.id=?',[$g['link']['session_id']])->fetch();
@@ -67,9 +72,10 @@ function reviewCompletedHistory(int $pid,string $key,string $evidence,int $versi
  $lock='masiha-history-review';if((int)q('SELECT GET_LOCK(?,10)',[$lock])->fetchColumn()!==1)throw new DomainException('بررسی دیگری در حال ثبت است؛ دوباره تلاش کنید.');
  try{
   $db->beginTransaction();
+  $data=historyGroups($pid);$g=$data['groups'][$key]??null;
+  if(!empty($g['link']['source_hash']))$key=$g['link']['source_hash'];
   $old=q('SELECT * FROM visit_history_links WHERE source_hash=? FOR UPDATE',[$key])->fetch();
   if(($old&&(int)$old['pid']!==$pid)||($old?(int)$old['version']:0)!==$version)throw new DomainException('سابقه بررسی تغییر کرده است؛ صفحه را تازه کنید.');
-  $data=historyGroups($pid);$g=$data['groups'][$key]??null;
   if(!$g||!empty($g['native_import'])||!hash_equals($g['evidence_hash'],$evidence)||$g['identity_conflict'])throw new DomainException('هویت یا اطلاعات منبع تغییر کرده است؛ ابتدا اتصال پرونده را بررسی و صفحه را تازه کنید.');
   if(!$g['done']||($decision!=='exclude'&&!$g['consistent']))throw new DomainException('وضعیت یا تاریخ منبع ناسازگار است؛ این سابقه قابل شمارش نیست.');
   if($decision==='native'){
@@ -90,7 +96,7 @@ function historyReviewView():void{
  echo '<section class="panel form-panel"><h2>جمع تأییدشده: '.fa($data['verified_total']).'</h2><p>جلسات مسیحا: '.fa($data['native']).' · سوابق مستقل تأییدشده: '.fa($data['historical']).' · متصل به جلسه موجود: '.fa($data['mapped']).'</p><p>نیازمند بررسی: '.fa($data['pending']).' · ردیف تکراری منبع: '.fa($data['duplicate_rows']).'</p>';
  if(!$data['complete'])echo '<p class="notice">این عدد مجموع قطعی تمام سوابق نیست؛ موارد بررسی‌نشده در جمع وارد نشده‌اند.</p>';
  if($data['uncoded_done'])echo '<p class="notice">'.fa($data['uncoded_done']).' ردیف انجام‌شده بدون کد نوبت وجود دارد؛ برای شمارش قطعی باید شناسه منبع تکمیل شود.</p>';
- echo '<p class="hint">هر کد نوبت در هر حساب بقراط یک مراجعه محسوب می‌شود. تاریخ یکسان به‌تنهایی اثبات تکراری بودن نیست. این بررسی فقط شمارش را تغییر می‌دهد و اطلاعات درمان یا مالی را بازنویسی نمی‌کند.</p></section>';
+ echo '<p class="hint">هر کد نوبت برای هر بیمار در هر حساب بقراط یک مراجعه محسوب می‌شود. تاریخ یکسان به‌تنهایی اثبات تکراری بودن نیست. این بررسی فقط شمارش را تغییر می‌دهد و اطلاعات درمان یا مالی را بازنویسی نمی‌کند.</p></section>';
  $page=max(1,(int)($_GET['p']??1));$groups=array_values(array_filter($data['groups'],static fn($g)=>$g['done']));$pages=max(1,(int)ceil(count($groups)/20));$page=min($page,$pages);
  foreach(array_slice($groups,($page-1)*20,20) as $g){echo '<section class="panel form-panel"><h2>نوبت '.e($g['code']).'</h2><p>تاریخ: '.e(implode(' / ',array_keys($g['dates']))).' · ردیف‌های منبع: '.fa($g['rows']).'</p>';
   echo '<p>'.($g['identity_conflict']?'تعارض اتصال پرونده؛ ابتدا هویت بررسی شود.':($g['review_valid']?'بررسی معتبر ثبت شده':'نیازمند بررسی')).'</p>';

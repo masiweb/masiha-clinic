@@ -22,7 +22,10 @@ function importDashboardFragments(array $c):array{
  $check=['complete'=>0,'incomplete'=>0,'pending'=>0];$held=[];$photoErrors=0;
  if($r){
   foreach(q("SELECT status,COUNT(*) n FROM import_checkpoints WHERE run_id=? GROUP BY status",[$r['id']])->fetchAll() as $row)$check[$row['status']]=(int)$row['n'];
-  $held=q("SELECT page_no,row_no,error_code FROM import_checkpoints WHERE run_id=? AND status='incomplete' ORDER BY page_no,row_no LIMIT 30",[$r['id']])->fetchAll();
+  $held=q("SELECT k.page_no,k.row_no,k.error_code,k.error_detail,t.verified_name,t.ordinal,l.page_no current_page,l.row_no current_row
+    FROM import_checkpoints k LEFT JOIN boghrat_source_id_targets t ON t.run_id=k.run_id AND t.source_key=k.source_key
+    LEFT JOIN boghrat_source_id_live_targets l ON l.run_id=t.run_id AND l.ordinal=t.ordinal
+    WHERE k.run_id=? AND k.status='incomplete' ORDER BY k.page_no,k.row_no LIMIT 100",[$r['id']])->fetchAll();
   $photoErrors=(int)q("SELECT COUNT(*) FROM import_events WHERE run_id=? AND code LIKE 'profile_photo_%' AND code<>'profile_photo_saved'",[$r['id']])->fetchColumn();
  }
  $parts=[];
@@ -49,7 +52,6 @@ function importDashboardFragments(array $c):array{
  else{
   if($r&&($r['status']!=='complete'||$check['incomplete']>0)){formstart('import_resume');hidden('run_id',$r['id']);echo '<button class="button primary" type="submit">ادامه انتقال</button></form>';}
   formstart('import_start');hidden('start_page',1);hidden('start_row',1);echo '<button class="button '.($r?'secondary':'primary').'" type="submit">'.($r?'انتقال از ابتدا':'شروع انتقال').'</button></form>';
-  formstart('import_start_five50');hidden('start_page',1);hidden('start_row',1);echo '<button class="button secondary" type="submit">آزمایش از ابتدا (۵۰ مراجعه، '.fa(importParallelTabs()).' تب)</button></form>';
  }
  if(!$r||$r['status']!=='running')echo '<a class="button secondary import-reset-button" href="/imports?reset=1">حذف داده‌های واکشی‌شده</a>';
  echo '<a class="button secondary" href="/imports?browser=1" target="_blank" rel="noopener noreferrer">مرورگر بقراط</a></div>';
@@ -57,8 +59,14 @@ function importDashboardFragments(array $c):array{
  ob_start();
  if($held){
   echo '<section class="panel form-panel">';
-  echo '<details class="import-review"><summary>پرونده‌های ناقص این اجرا ('.fa($check['incomplete']).')</summary><div class="table-scroll"><table><thead><tr><th>صفحه</th><th>ردیف</th><th>دلیل</th></tr></thead><tbody>';
-  foreach($held as $h){$code=$h['error_code'];$label=match($code){'readiness_timeout_personal_tab'=>'آماده نشدن اطلاعات شخصی','readiness_timeout_record_recovery'=>'بازیابی فهرست پس از پرونده ناموفق','readiness_timeout_attachment_download_exhausted'=>'دریافت پیوست پس از تلاش مجدد ناموفق','appointment_identity_conflict'=>'تعارض شناسه نوبت','appointment_status_unconfirmed'=>'وضعیت نوبت در بقراط قابل تأیید نیست','appointment_practitioner_unconfirmed'=>'درمانگر نوبت قابل تأیید نیست','appointment_evidence_conflict'=>'تعارض اطلاعات نوبت','finance_review_pending'=>'نیازمند بررسی مالی',default=>$code};echo '<tr><td>'.fa($h['page_no']).'</td><td>'.fa(importGlobalRowNumber((int)$h['page_no'],(int)$h['row_no'])).'</td><td>'.e($label).'</td></tr>';}
+  echo '<details class="import-review"><summary>پرونده‌های ناقص این اجرا ('.fa($check['incomplete']).')</summary><div class="table-scroll"><table><thead><tr><th>نام مراجعه‌کننده</th><th>صفحه اخیر</th><th>ردیف در صفحه</th><th>محل خطا</th><th>دلیل و جزئیات</th></tr></thead><tbody>';
+  foreach($held as $h){$code=$h['error_code'];$label=match($code){'timeline_attachment_ownership_unconfirmed'=>'انتساب مدرک به نوبت قابل تأیید نیست','timeline_attachment_date_unconfirmed'=>'تاریخ مدرک قابل تأیید نیست','timeline_position_unconfirmed'=>'موقعیت مدرک قابل تأیید نیست','browser_record_recovery_exhausted'=>'بازیابی ارتباط مرورگر برای این پرونده ناموفق بود','attachment_source_edits_unconfirmed'=>'تغییرات احتمالی فرم منبع؛ نیازمند بررسی','source_edit_state_unconfirmed'=>'وضعیت فرم منبع قابل تأیید نیست','recovery_popup_requires_review'=>'پنجره پرونده نیازمند بررسی دستی','recovery_popup_ambiguous'=>'پنجره‌های پرونده مبهم هستند','timeline_form_popup_ambiguous'=>'فرم باز منبع مبهم است','timeline_form_close_unconfirmed'=>'بستن فرم منبع تأیید نشد','readiness_timeout_personal_tab'=>'آماده نشدن اطلاعات شخصی','readiness_timeout_record_recovery'=>'بازیابی فهرست پس از پرونده ناموفق','readiness_timeout_attachment_download_exhausted'=>'دریافت پیوست پس از تلاش مجدد ناموفق','appointment_identity_conflict'=>'تعارض شناسه نوبت','appointment_status_unconfirmed'=>'وضعیت نوبت در بقراط قابل تأیید نیست','appointment_practitioner_unconfirmed'=>'درمانگر نوبت قابل تأیید نیست','appointment_evidence_conflict'=>'تعارض اطلاعات نوبت','finance_review_pending'=>'نیازمند بررسی مالی',default=>$code};echo '<tr><td>'.e($h['verified_name']?:'هنوز ثبت نشده').'</td><td>'.fa($h['current_page']??$h['page_no']).'</td><td>'.fa(1+(int)($h['current_row']??$h['row_no'])).'</td><td>'.fa($h['page_no']).' / '.fa(1+(int)$h['row_no']).'</td><td>'.e($label).' <small>'.e($code).'</small>';
+   $details=json_decode($h['error_detail']??'[]',true);
+   foreach(is_array($details)?$details:[] as $d){
+    $reason=match($d['reason']??''){'missing_appointment_code'=>'کد نوبت یافت نشد','multiple_codes_in_block'=>'چند کد در یک بلوک نوبت','missing_appointment_date'=>'تاریخ نوبت یافت نشد','duplicate_code_same_date'=>'کد نوبت تکراری در یک تاریخ','duplicate_code_different_date'=>'کد نوبت تکراری در تاریخ‌های متفاوت','history_timeline_date_mismatch'=>'تاریخ در سابقه و پرونده متفاوت است','appointment_field_mismatch'=>'مقدار یکی از مشخصات نوبت متفاوت است','code_owned_by_other_patient'=>'کد به پرونده دیگری متصل است','mapped_date_mismatch'=>'تاریخ با نوبت مقصد متفاوت است',default=>$d['reason']??'مرحله خطا'};
+    echo '<div>'.e($reason);foreach(['appointment_code'=>'کد','date'=>'تاریخ','previous_date'=>'تاریخ قبلی','section'=>'بخش','card'=>'کارت','block'=>'بلوک','code_count'=>'تعداد کد','field'=>'فیلد','stage'=>'مرحله','attempt'=>'تلاش'] as $f=>$label2)if(isset($d[$f]))echo ' · '.e($label2).': '.e((string)$d[$f]);echo '</div>';
+   }
+   if(!$details)echo '<div>جزئیات دقیق هنوز ثبت نشده؛ نیازمند بررسی مجدد</div>';echo '</td></tr>';}
   echo '</tbody></table></div></details></section>';
  }
  $parts['held']=ob_get_clean();

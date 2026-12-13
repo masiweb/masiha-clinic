@@ -110,7 +110,7 @@ def extract_profile(personal):
         ),
         "national_id": digits(r"کد ملی:\s*([0-9۰-۹٠-٩]{10})(?![0-9۰-۹٠-٩])"),
         "father_name": first(
-            r"نام پدر:\s*(.+?)(?=\s+وضعیت تاهل:|\s+وضعیت تأهل:|\s+تاریخ تولد:|\s+شغل:|\s+تحصیلات:|\s+قد:|\s+آدرس:|\s+بیماری(?:\s+های|‌های)\s+خاص:|\s+assignment\s+فرم|$)"
+            r"نام پدر:(.*?)(?=\s+وضعیت تاهل:|\s+وضعیت تأهل:|\s+تاریخ تولد:|\s+شغل:|\s+تحصیلات:|\s+قد:|\s+آدرس:|\s+بیماری(?:\s+های|‌های)\s+خاص:|\s+assignment\s+فرم|$)"
         ),
         "marital_status": first(
             r"وضعیت (?:تاهل|تأهل):\s*(.+?)(?=\s+تاریخ تولد:|\s+آدرس:|\s+بیماری(?:\s+های|‌های)\s+خاص:|\s+assignment\s+فرم|$)"
@@ -268,11 +268,24 @@ def extract_form_fields(forms):
     return out
 
 
+PRACTITIONER_FIELD = re.compile(r"^(?:(درمانگر|پزشک)\s*[:：]\s*|assignment_ind\s+)(.+)$")
+HISTORY_CARD_TYPES = {"[[masiha:appointment]]": "appointment", "[[masiha:payment]]": "payment"}
+
+
+def practitioner_key(name):
+    value = clean(name).replace("‌", " ")
+    value = " ".join(value.split())
+    return re.sub(r"^(?:(?:آقای|خانم|آقا|دکتر)\s+)+", "", value).casefold()
+
+
 def extract_history_summary(history, *, verified_only=False):
-    lines = [clean(line) for line in source_text(history).splitlines() if clean(line)]
+    raw_lines = [line.strip() for line in source_text(history).splitlines() if clean(line)]
+    lines = [clean(line) for line in raw_lines]
     events = []
     current = {}
     finance_summary = {}
+    snapshot_conflict = False
+    context_date = ""
     discount_layouts = {}
 
     summary_labels = {
@@ -293,19 +306,29 @@ def extract_history_summary(history, *, verified_only=False):
             "appointment_code", "date_jalali", "status", "services", "goods", "notes",
             "practitioner", "debt", "credit_toman", "payment_methods", "refunds", "discounts",
         ))
-        has_totals = any(key in current for key in ("payments_toman", "settled_toman", "service_cost_toman"))
+        has_totals = any(key in current for key in ("payments_toman", "settled_toman", "service_cost_toman", "explicit_goods_charge_toman"))
+        current.pop("inherited_date", None)
         if has_details or has_totals:
-            charge = current.get("service_cost_toman")
+            charge = current.get("service_cost_toman", 0 if "explicit_goods_charge_toman" in current else None)
             if charge is not None:
-                current["charge_total_toman"] = charge
+                explicit_goods = current.get("explicit_goods_charge_toman")
+                current["charge_total_toman"] = charge if explicit_goods is None else charge + explicit_goods
+                if explicit_goods is not None:
+                    current["verified_service_charge_toman"] = charge
+                    current["verified_goods_charge_toman"] = explicit_goods
+                    current["goods_cost_toman"] = explicit_goods
                 priced_services = current.get("service_items") or []
                 if priced_services and all(item.get("amount_toman") is not None for item in priced_services):
                     service_total = sum(int(item["amount_toman"]) for item in priced_services)
                     current["service_items_total_toman"] = service_total
                     goods = current.get("goods_items") or []
-                    if goods and charge >= service_total:
+                    if explicit_goods is not None and charge != service_total and verified_only:
+                        current["finance_conflict"] = True
+                    elif goods and explicit_goods is None and charge >= service_total:
                         goods_total = charge - service_total
                         current["goods_cost_toman"] = goods_total
+                        current["verified_service_charge_toman"] = service_total
+                        current["verified_goods_charge_toman"] = goods_total
                         if len(goods) == 1 and not verified_only:
                             goods[0]["amount_toman"] = goods_total
             current["discounts_toman"] = sum(
@@ -317,22 +340,37 @@ def extract_history_summary(history, *, verified_only=False):
         discount_layouts.clear()
 
     for index, line in enumerate(lines):
+        if verified_only and line in ("[[masiha:history_page]]", "[[masiha:card_end]]"):
+            flush()
+            if line == "[[masiha:history_page]]":
+                context_date = ""
+            continue
+        if verified_only and line in HISTORY_CARD_TYPES:
+            flush()
+            current["card_type"] = HISTORY_CARD_TYPES[line]
+            if context_date:
+                current["date_jalali"] = context_date
+                current["inherited_date"] = True
+            continue
         for label, key in summary_labels.items():
             match = re.search(re.escape(label) + rf":\s*(-?{MONEY_AMOUNT})", line)
             if match:
                 value = money_number(match.group(1))
                 if value is not None:
+                    if key in finance_summary and finance_summary[key] != value:
+                        snapshot_conflict = True
                     finance_summary[key] = value
 
-        match = re.search(
+        match = re.fullmatch(
             r"(?:(?:شنبه|یکشنبه|دوشنبه|سه شنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\s*-\s*)?"
             r"(1[2345]\d{2}/\d{1,2}/\d{1,2})",
             line,
         )
-        if match and "ساعت" not in line and "ثبت" not in line:
-            if current.get("appointment_code") or current.get("date_jalali"):
+        if match:
+            inherited = current.pop("inherited_date", False)
+            if not inherited and (current.get("appointment_code") or current.get("date_jalali")):
                 flush()
-            current["date_jalali"] = match.group(1)
+            current["date_jalali"] = context_date = match.group(1)
 
         match = re.search(r"ساعت\s*([0-2]?\d:[0-5]\d)", line)
         if match:
@@ -345,20 +383,32 @@ def extract_history_summary(history, *, verified_only=False):
         if time_range:
             current["end"] = time_range.group(2)
 
-        match = re.search(r"کد نوبت:\s*(\d+)", line)
-        if match:
-            code = match.group(1)
-            if verified_only and current.get("appointment_code") not in (None, code):
+        found_codes = re.findall(r"کد\s+نوبت\s*[:：]?\s*(\d+)", line)
+        if verified_only and len(set(found_codes)) > 1:
+            current["appointment_code_conflict"] = True
+        for code in found_codes:
+            prior = current.get("appointment_code")
+            if verified_only and current.get("card_type") and prior and code != prior:
+                current["appointment_code_conflict"] = True
+            elif verified_only and prior not in (None, code):
                 date = current.get("date_jalali")
                 flush()
                 if date:
                     current["date_jalali"] = date
-            current["appointment_code"] = code
+            if not current.get("appointment_code_conflict"):
+                current["appointment_code"] = code
+            if verified_only:
+                current["code_representations"] = current.get("code_representations", 0) + 1
 
-        if "assignment_ind" in line:
-            value = clean(line.split("assignment_ind", 1)[1])
-            if value:
-                current["practitioner"] = value
+        practitioner = PRACTITIONER_FIELD.fullmatch(raw_lines[index])
+        if practitioner:
+            role, name = practitioner.groups()
+            if verified_only and current.get("practitioner") and practitioner_key(current["practitioner"]) != practitioner_key(name):
+                current["practitioner_conflict"] = True
+            else:
+                current["practitioner"] = name
+            if role:
+                current["practitioner_role"] = "doctor" if role == "پزشک" else "therapist"
 
         match = re.search(r"بابت:\s*(.+)$", line)
         if match:
@@ -417,6 +467,11 @@ def extract_history_summary(history, *, verified_only=False):
             if amount is not None:
                 current["service_cost_toman"] = amount
 
+        if verified_only:
+            goods_charge = re.search(rf"هزینه کالا(?:ها)?:\s*({MONEY_AMOUNT})", line)
+            if goods_charge:
+                current["explicit_goods_charge_toman"] = money_number(goods_charge.group(1))
+
         for label, key in (("مجموع پرداختی", "payments_toman"),
                            ("مجموع تسویه حساب", "settled_toman")):
             match = re.search(rf"{label}:\s*(-?{MONEY_AMOUNT})", line)
@@ -465,9 +520,10 @@ def extract_history_summary(history, *, verified_only=False):
         code = event.get("appointment_code")
         if code:
             versions = coded.setdefault(code, [])
-            if event in versions:
+            evidence = {k: v for k, v in event.items() if k != "code_representations"}
+            if event.get("card_type") != "payment" and evidence in versions:
                 continue
-            versions.append(event)
+            versions.append(evidence)
         unique_events.append(event)
 
     if verified_only:
@@ -483,7 +539,7 @@ def extract_history_summary(history, *, verified_only=False):
         for event in unique_events:
             key = event.get("appointment_code"), event.get("date_jalali")
             candidates = visits.get(key, [])
-            if (len(candidates) != 1
+            if (event.get("card_type") or len(candidates) != 1
                     or any(field in event for field in ("time", "practitioner", "status", "reason",
                                                          "services", "goods", "notes", "service_cost_toman"))
                     or not any(field in event for field in (*detail_keys, "payments_toman", "settled_toman"))):
@@ -580,7 +636,7 @@ def extract_history_summary(history, *, verified_only=False):
             "date_jalali": event.get("date_jalali", ""),
             "appointment_code": event.get("appointment_code", ""),
         }
-        charge = event.get("service_cost_toman")
+        charge = event.get("charge_total_toman")
         if charge is not None:
             transactions.append({
                 **common,
@@ -666,6 +722,7 @@ def extract_history_summary(history, *, verified_only=False):
 
     return {
         "events": events,
+        "snapshot_conflict": snapshot_conflict,
         "financial_lines": financial_lines,
         "financial_summary": finance_summary,
         "transactions": transactions,

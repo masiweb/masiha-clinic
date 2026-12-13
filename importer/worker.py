@@ -11,7 +11,7 @@ from media import MediaError,media_identity_hash,media_source_key,normalize_jala
 from login_mode import password_form, PasswordModeError
 BASE=pathlib.Path(__file__).resolve().parent
 class Stop(Exception):
- def __init__(self,code,status='error'):self.code=code;self.status=status
+ def __init__(self,code,status='error',detail=None):self.code=code;self.status=status;self.detail=detail
 
 def bridge(op,**kw):
  try:
@@ -53,6 +53,32 @@ _PLACEHOLDER=re.compile(r'\{\{|در حال بارگذاری|لطفا[ً]? صبر
 _LOCATION=(1,0)
 
 
+# Fixed reason codes only. Never print raw browser messages, URLs,
+# locators, patient data or browser call logs.
+def browser_fault_kind(exc):
+ from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
+ if isinstance(exc,Stop):
+  if exc.code=='browser_transport_retry':return 'transport'
+  if exc.code=='reception_tab_closed':return 'target_closed'
+  if exc.code=='readiness_timeout':return 'ui_wait'
+  return 'not_browser'
+ if isinstance(exc,BrowserTimeout):return 'ui_wait'
+ tb=exc.__traceback__
+ from_playwright=isinstance(exc,BrowserError)
+ while tb:
+  if tb.tb_frame.f_globals.get('__name__','').startswith('playwright.'):
+   from_playwright=True
+  tb=tb.tb_next
+ if not from_playwright:return 'not_browser'
+ detail=str(exc).partition('\n')[0]
+ if any(x in detail for x in ('Cannot find object to','Unknown new child','Connection closed while reading from the driver','Playwright connection closed','Object has been collected','Connection closed','Session closed')):
+  return 'transport'
+ if any(x in detail for x in ('Target page, context or browser has been closed','Target closed')):
+  return 'target_closed'
+ if any(x in detail for x in ('Execution context was destroyed','Cannot find context with specified id','Frame was detached','Element is not attached to the DOM','is interrupted by another navigation','Timeout')):
+  return 'ui_wait'
+ return 'unknown_browser'
+
 class ReadinessTimeout(Stop):
  def __init__(self,stage,number=None,index=None):
   super().__init__('readiness_timeout','blocked')
@@ -64,29 +90,43 @@ class ReadinessTimeout(Stop):
 class Readiness:
  def __init__(self,stage,number=None,index=None):
   self.error=ReadinessTimeout(stage,number,index)
+  self.name_error=None
   seconds={'personal_tab':PERSONAL_TAB_READINESS_SECONDS,'reception_page':RECEPTION_READINESS_SECONDS,
            'patient_list_pagination':PAGINATION_READINESS_SECONDS,'patient_list':PAGINATION_READINESS_SECONDS,
-           'source_id_live_page':PAGINATION_READINESS_SECONDS}.get(stage,READINESS_SECONDS)
+           'source_id_live_page':PAGINATION_READINESS_SECONDS,'timeline':PAGINATION_READINESS_SECONDS}.get(stage,READINESS_SECONDS)
   self.end=time.monotonic()+seconds
 
  def remaining(self):
   remaining=self.end-time.monotonic()
-  if remaining<=0:raise self.error
+  if remaining<=0:raise self.name_error or self.error
   return remaining
 
  def call(self,action,*args,**kwargs):
   from playwright.sync_api import TimeoutError as BrowserTimeout
   try:
    value=action(*args,timeout=max(1,int(self.remaining()*1000)),**kwargs)
-  except BrowserTimeout as exc:
-   raise self.error from exc
+  except Exception as exc:
+   self.browser_failure(exc)
   self.remaining()
   return value
+
+ def browser_failure(self,exc):
+  if isinstance(exc,Stop):raise exc
+  kind=browser_fault_kind(exc)
+  if kind=='ui_wait':
+   print('Browser UI retry: stage='+self.error.stage,flush=True)
+   raise self.error from exc
+  if kind=='transport':
+   print('Browser channel retry: stage='+self.error.stage,flush=True)
+   raise Stop('browser_transport_retry','error') from exc
+  if kind=='target_closed':raise Stop('reception_tab_closed','blocked') from exc
+  raise exc
 
  def until(self,probe):
   while True:
    self.remaining()
-   value=probe()
+   try:value=probe()
+   except Exception as exc:self.browser_failure(exc)
    remaining=self.remaining()
    if value:return value
    time.sleep(min(.05,remaining))
@@ -118,8 +158,8 @@ def panel(page,deadline=None):
  return result
 
 
-def _profile_tab(p,label,icon,*,accept=None,stage=None):
- deadline=Readiness(stage or ('history_tab' if icon=='history' else 'personal_tab'))
+def _profile_tab(p,label,icon,*,accept=None,deadline=None):
+ deadline=deadline or Readiness('history_tab' if icon=='history' else 'personal_tab')
  exact=p.get_by_role('button',name=re.compile(r'^\s*(?:'+re.escape(icon)+r'\s*)?'+r'\s+'.join(map(re.escape,label.split()))+r'\s*$'))
  tab=exact.first
  deadline.call(tab.wait_for,state='visible')
@@ -206,7 +246,33 @@ def _section_step(root,direction,stage,accept):
  return deadline.until(ready)
 
 
-def _history_pages(root,min_chars=12,on_page=None,*,first=None,stage='history',accept=None):
+def _typed_history_text(root, rendered):
+ # Only visible DOM card boundaries establish type. A payment with a time
+ # or code is still independent unless the source explicitly supplies a code.
+ cards=root.evaluate(r"""root=>{
+  const selector='.ehr-appointment-block,.ehr-payment-block,[data-card-type="appointment"],[data-card-type="payment"]';
+  return [...root.querySelectorAll(selector)].filter(e=>e.checkVisibility({visibilityProperty:true}) &&
+    !e.parentElement.closest(selector)).map(e=>[
+      e.matches('.ehr-payment-block,[data-card-type="payment"]')?'payment':'appointment',e.innerText.trim()]);
+ }""")
+ if not cards:return rendered
+ result=['[[masiha:history_page]]']
+ position=0
+ for kind,body in cards:
+  index=rendered.find(body,position) if body else -1
+  if index<0:raise Stop('history_pagination_unconfirmed')
+  result.extend((rendered[position:index],f'[[masiha:{kind}]]',body,'[[masiha:card_end]]'))
+  position=index+len(body)
+ return '\n'.join((*result,rendered[position:]))
+
+
+def _clinical_diagnostic(reason,stage,card_type,**counts):
+ # Only callers using fixed categories and numeric counts may emit this.
+ print(json.dumps(dict(reason=reason,stage=stage,card_type=card_type,page=_LOCATION[0],
+                       row=_LOCATION[1]+1,**counts),sort_keys=True),flush=True)
+
+
+def _history_pages(root,min_chars=12,on_page=None,*,first=None,stage='history',accept=None,transform=None):
  pages=[];links=[];seen=set()
  while True:
   previous=_section_step(root,-1,stage,accept)
@@ -217,7 +283,7 @@ def _history_pages(root,min_chars=12,on_page=None,*,first=None,stage='history',a
   content=_section_content(root)
   if content in seen:raise Stop('history_pagination_unconfirmed')
   seen.add(content)
-  pages.append(current)
+  pages.append(transform(root,current) if transform else current)
   if on_page:on_page(root,len(pages))
   links.extend(_section_links(root))
   current=_section_step(root,1,stage,accept)
@@ -229,6 +295,75 @@ def _profile_identity(cells):
  if len(cells)!=6:raise Stop('columns_changed')
  return tuple(re.sub(r'\s+',' ',str(x)).strip() for x in cells[1:5])
 
+# Read visible name text without treating adjacent tag chips as name characters.
+# Preserve inline runs and explicit line breaks so comparison can normalize
+# display spacing independently of the reception key and stored name.
+_NAME_DOM_JS = r"""
+ const visible=e=>!e.closest('[hidden],[aria-hidden="true"]') &&
+   e.checkVisibility({visibilityProperty:true,opacityProperty:true});
+ const nameText=e=>{
+  if(!visible(e))return '';
+  // Retain Chromium's original rendered whitespace where no additional
+  // exclusions are required. Existing reception snapshots use that text.
+  if(!e.querySelector('.hashtags,[aria-hidden="true"]') &&
+     ![...e.querySelectorAll('*')].some(child=>getComputedStyle(child).opacity==='0'))
+   return e.innerText.trim();
+  const read=node=>{
+   if(node.nodeType===Node.TEXT_NODE)return node.textContent;
+   if(node.nodeType!==Node.ELEMENT_NODE || node.matches('.hashtags,script,style') || !visible(node))return '';
+   if(node.tagName==='BR')return '\n';
+   const text=[...node.childNodes].map(read).join('');
+   return /^(block|flex|grid|list-item)$/.test(getComputedStyle(node).display) ? '\n'+text+'\n' : text;
+  };
+  return read(e).trim();
+ };
+"""
+
+_PROFILE_HEADER_JS = r"""panel=>{
+""" + _NAME_DOM_JS + r"""
+ const layouts=[...panel.querySelectorAll('.gray')].filter(e=>
+   e.querySelector(':scope > .infoBox, :scope > b.darkMustard'));
+ if(!layouts.length)return {status:'legacy'};
+ const active=layouts.filter(visible);
+ if(!active.length)return {status:'hidden'};
+ if(active.length!==1)return {status:'ambiguous'};
+ const headers=[...active[0].querySelectorAll(':scope > b.darkMustard')];
+ if(!headers.length)return {status:'missing'};
+ if(headers.length!==1)return {status:'ambiguous'};
+ if(!visible(headers[0]))return {status:'hidden'};
+ const name=nameText(headers[0]);
+ return name ? {status:'present',name} : {status:'empty'};
+}"""
+
+_PROFILE_HONORIFIC=re.compile(r'^(?:آقای|خانم|آقا) ')
+
+def _profile_name_matches(profile,row):
+ def comparable(value):
+  # Half-spaces are equivalent to display spaces only in this comparison.
+  value=identity_text(source_text(value).replace('‌',' '))
+  return ' '.join(clean(value).split()).casefold()
+ candidate=comparable(profile)
+ expected=comparable(row)
+ return bool(candidate and expected and (candidate==expected or
+             _PROFILE_HONORIFIC.sub('',candidate,count=1)==expected))
+
+def _name_failure(code,stage,reason):
+ error=Stop(code,'blocked',{'stage':stage,'reason':reason})
+ error.stage=stage
+ return error
+
+def _profile_header(panel):
+ return panel.evaluate(_PROFILE_HEADER_JS)
+
+def _verify_profile_header(header,row_name):
+ state=header['status']
+ if state=='legacy':return
+ if state!='present' or _PLACEHOLDER.search(header.get('name','')):
+  raise _name_failure('profile_name_unconfirmed','personal_tab',
+                      state if state!='present' else 'placeholder')
+ if not _profile_name_matches(header['name'],row_name):
+  raise _name_failure('profile_name_conflict','personal_tab','row_profile_disagreement')
+
 def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,row=None):
  identity=_profile_identity(cells)
  if _profile_identity(_row_cells(page,index))!=identity:raise Stop('list_changed_resume_review')
@@ -238,12 +373,40 @@ def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,ro
  popup=Readiness('profile_popup')
  if not complete_menu:popup.call(row.locator('button[aria-label="info"]').click)
  p=panel(page,popup)
+ _,row_name,national,mobile=row_identity(cells)
+ deadline=Readiness('personal_tab')
+ last=None
+ since=0
  def personal_ready(text):
+  nonlocal last,since
+  header=_profile_header(p)
+  if header['status']!='legacy':
+   try:_verify_profile_header(header,row_name)
+   except Stop as exc:
+    deadline.name_error=exc
+    last=None
+    return False
+   deadline.name_error=None
+   current=(header['name'],text)
+   if current!=last:
+    last=current;since=time.monotonic()
+    return False
+   if time.monotonic()-since<.35:return False
+  else:
+   deadline.name_error=None
+   last=None
   profile=extract_profile(text)
-  return bool(profile['national_id'] or profile['mobile'] or _section_content(p,exclude_controls=True))
- personal=_profile_tab(p,'اطلاعات شخصی','person',accept=personal_ready if complete_menu else None)
+  return bool((complete_menu and (profile['national_id'] or profile['mobile']))
+              or _section_content(p,exclude_controls=True))
+ try:
+  personal=_profile_tab(p,'اطلاعات شخصی','person',accept=personal_ready,deadline=deadline)
+ except ReadinessTimeout:
+  # The generic placeholder gate can prevent the acceptance probe from
+  # running at all. Once the personal tab was opened, diagnose its header.
+  if p.count()==1 and p.is_visible():
+   _verify_profile_header(_profile_header(p),row_name)
+  raise
  if 'اطلاعات شخصی' not in personal:raise Stop('content_not_ready')
- _,_,national,mobile=row_identity(cells)
  profile=extract_profile(personal)
  if not complete_menu and ((national and profile['national_id'] and national!=profile['national_id']) or
      (not national and mobile and profile['mobile'] and mobile!=profile['mobile'])):
@@ -256,15 +419,51 @@ def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,ro
 def patient_rows(page):
  return page.locator('tr:visible').filter(has=page.locator('button[aria-label="more_vert"],button[aria-label="info"]'))
 
-def signature(page):
- return patient_rows(page).evaluate_all("""rows=>JSON.stringify(rows.map(r=>
-  [...r.querySelectorAll(':scope > td')].slice(0,5).map(c=>c.innerText.trim())))""")
+PATIENT_CELLS_JS = r"""rows=>{
+""" + _NAME_DOM_JS + r"""
+ return rows.map(row=>{
+  const cells=[...row.querySelectorAll(':scope > td')];
+  const values=cells.map(cell=>cell.innerText.trim());
+  if(cells.length!==6)return values;
+  const cell=cells[1];
+  const names=[...cell.querySelectorAll('.patient-name')];
+  if(names.length){
+   values[1]=names.length===1 && !names[0].closest('.hashtags') ? nameText(names[0]) : '';
+  }else if(cell.querySelector('.hashtags')){
+   // An unscoped name beside separate chips is safe only when the cell
+   // has one text group or one visible element supplying the name.
+   const elements=[...cell.children].filter(e=>!e.matches('.hashtags,br') && visible(e));
+   const directText=[...cell.childNodes].some(n=>n.nodeType===Node.TEXT_NODE && n.textContent.trim());
+   values[1]=elements.length>1 || (elements.length && directText) ? '' : nameText(cell);
+  }else{
+   values[1]=nameText(cell);
+  }
+  return values;
+ });
+}"""
 
-def _ready_rows(page,previous=None):
+def _require_row_name(name):
+ if not identity_text(name).strip() or _PLACEHOLDER.search(name):
+  raise _name_failure('reception_row_name_unconfirmed','patient_list',
+                      'placeholder' if name else 'missing_hidden_or_ambiguous')
+
+
+def signature(page):
+ rows=patient_rows(page).evaluate_all(PATIENT_CELLS_JS)
+ if any(len(row)!=6 for row in rows):raise Stop('columns_changed','blocked')
+ for row in rows:_require_row_name(row[1])
+ return json.dumps([row[:5] for row in rows],ensure_ascii=False)
+
+def _ready_rows(page,previous=None,*,deadline=None):
+ if deadline:deadline.name_error=None
  visible_block(page)
  body=page.locator('body')
  if body.count()!=1 or _busy(body):return False
- rows=json.loads(signature(page))
+ try:rows=json.loads(signature(page))
+ except Stop as exc:
+  if deadline is None or exc.code!='reception_row_name_unconfirmed':raise
+  deadline.name_error=exc
+  return False
  if not rows:
   # Confirm an explicit empty table message, never infer emptiness from missing rows.
   empty=page.locator('tr:visible, [role="status"]:visible').all_inner_texts()
@@ -278,7 +477,7 @@ def _ready_rows(page,previous=None):
 def wait_rows(page,previous=None,*,deadline=None):
  deadline=deadline or Readiness('patient_list')
  if isinstance(previous,str):previous=json.loads(previous)
- return deadline.until(lambda:_ready_rows(page,previous))
+ return deadline.until(lambda:_ready_rows(page,previous,deadline=deadline))
 
 
 def page_number(page):
@@ -332,7 +531,7 @@ def turn_page(page,wanted):
    except Stop:return False
    if new!=deadline.error.number:return False
    unchanged=page.locator(f'[data-masiha-list-page="{marker}"]:visible').count()
-   return new if _ready_rows(page,previous if unchanged else None) is True else False
+   return new if _ready_rows(page,previous if unchanged else None,deadline=deadline) is True else False
   mark_previous()
   try:
    deadline.call(move.click)
@@ -367,9 +566,11 @@ def turn_page(page,wanted):
 def _row_cells(page,index):
  rows=patient_rows(page)
  if not 0<=index<rows.count():raise Stop('list_changed_resume_review')
- # Use exactly the same direct-cell text normalization as signature().
- cells=rows.nth(index).evaluate("r=>[...r.querySelectorAll(':scope > td')].map(c=>c.innerText.trim())")
- if len(cells)!=6:raise Stop('columns_changed')
+ found=rows.nth(index).evaluate_all(PATIENT_CELLS_JS)
+ if len(found)!=1:raise Stop('list_changed_resume_review','blocked')
+ cells=found[0]
+ if len(cells)!=6:raise Stop('columns_changed','blocked')
+ _require_row_name(cells[1])
  return cells
 
 
@@ -481,7 +682,7 @@ def _open_reception(page,c,allow_login_redirect=False,*,deadline=None):
   if overlay.count():return 'covered'
   clinic_name=(deadline.call(clinic.get_attribute,'aria-label') or '').removeprefix('appClinic:').strip()
   if clinic_name!=c['clinic_name'].strip():raise Stop('clinic_mismatch','blocked')
-  if _ready_rows(page):return 'rows'
+  if _ready_rows(page,deadline=deadline):return 'rows'
   if all_patients.is_visible() and not patient_rows(page).count() and not _busy(page.locator('body')):
    return 'button'
 
@@ -530,7 +731,10 @@ def _open_reception(page,c,allow_login_redirect=False,*,deadline=None):
    wait_rows(page,deadline=deadline)
   return True
  except BrowserError as exc:
-  if page.is_closed():raise Stop('reception_tab_closed','blocked') from exc
+  kind=browser_fault_kind(exc)
+  if page.is_closed() or kind=='target_closed':raise Stop('reception_tab_closed','blocked') from exc
+  if kind=='transport':raise Stop('browser_transport_retry','error') from exc
+  if kind=='ui_wait':raise deadline.error from exc
   raise Stop('reception_browser_error','blocked') from exc
  except ReadinessTimeout as exc:
   if exc.__cause__ is not None:
@@ -574,20 +778,40 @@ def _scan_result(failures):
  return '_'.join(dict.fromkeys(failures))
 
 def _patient_menu_action(page,row,label):
- deadline=Readiness('patient_menu')
- more=row.locator('button[aria-label="more_vert"]:visible')
- deadline.call(more.first.wait_for,state='visible')
- if more.count()!=1:raise Stop('record_menu_missing')
- owner=deadline.call(more.get_attribute,'aria-owns')
- if not owner or not re.fullmatch(r'[\w-]+',owner):raise Stop('record_menu_missing')
- trigger=more.and_(row.locator(f'[aria-owns="{owner}"]'))
- menu=page.locator(f'[id="{owner}"]:visible')
- active=page.locator('._md-open-menu-container._md-active:visible')
- if menu.count() or active.count():raise Stop('record_menu_state_unconfirmed','blocked')
- expanded=trigger.and_(row.locator('[aria-expanded="true"]'))
- pattern=re.compile(r'^\s*(?:[a-z_]+\s+)?(?:'+label+r')\s*$')
- action=menu.get_by_role('menuitem',name=pattern)
+ # This is a read-only, row-bound menu action. A transient UI error must
+ # be retried through the record identity checks, not by repeating a click
+ # against an unverified menu.
+ deadline=Readiness('record_menu')
+ menu=expanded=active=None
+ def recover_owned_menu():
+  if page.is_closed():raise Stop('reception_tab_closed','blocked')
+  browser=page.context.browser
+  if browser is None or not browser.is_connected():raise Stop('manual_browser_unavailable','blocked')
+  visible_block(page)
+  if not _reception_route(page):raise Stop('record_popup_origin_changed','blocked')
+  if menu is None:return
+  if menu.count() or expanded.count():
+   if expanded.count()!=1 or menu.count()>1 or active.count()!=active.and_(menu).count():
+    raise Stop('record_menu_state_unconfirmed','blocked')
+   # Close only the proven row-owned menu. No generic dialog dismissal.
+   cleanup=Readiness('record_menu_close')
+   page.keyboard.press('Escape')
+   cleanup.call(menu.wait_for,state='hidden')
+   cleanup.call(expanded.wait_for,state='hidden')
+  if active.count():raise Stop('record_menu_state_unconfirmed','blocked')
  try:
+  more=row.locator('button[aria-label="more_vert"]:visible')
+  deadline.call(more.first.wait_for,state='visible')
+  if more.count()!=1:raise Stop('record_menu_missing')
+  owner=deadline.call(more.get_attribute,'aria-owns')
+  if not owner or not re.fullmatch(r'[\w-]+',owner):raise Stop('record_menu_missing')
+  trigger=more.and_(row.locator(f'[aria-owns="{owner}"]'))
+  menu=page.locator(f'[id="{owner}"]:visible')
+  active=page.locator('._md-open-menu-container._md-active:visible')
+  expanded=trigger.and_(row.locator('[aria-expanded="true"]'))
+  if menu.count() or active.count():raise Stop('record_menu_state_unconfirmed','blocked')
+  pattern=re.compile(r'^\s*(?:[a-z_]+\s+)?(?:'+label+r')\s*$')
+  action=menu.get_by_role('menuitem',name=pattern)
   deadline.call(trigger.click)
   deadline.call(expanded.wait_for,state='visible')
   deadline.call(menu.first.wait_for,state='visible')
@@ -597,25 +821,53 @@ def _patient_menu_action(page,row,label):
   if action.count()!=1:raise Stop('record_menu_action_unconfirmed')
   deadline.call(action.click)
  except ReadinessTimeout:
+  recover_owned_menu()
   raise
  except Stop as exc:
-  visible_block(page)
-  if menu.count() or expanded.count():
-   if expanded.count()!=1 or menu.count()>1 or active.count()!=active.and_(menu).count():
-    raise Stop('record_menu_state_unconfirmed','blocked') from exc
-   page.keyboard.press('Escape')
-   deadline.call(menu.wait_for,state='hidden')
-   deadline.call(expanded.wait_for,state='hidden')
-  if active.count():raise Stop('record_menu_state_unconfirmed','blocked') from exc
-  raise
+  # Never turn identity, access or unrecognized menu failures into a retry.
+  if exc.code not in ('record_menu_missing','record_menu_action_unconfirmed'):raise
+  recover_owned_menu()
+  raise ReadinessTimeout('record_menu') from exc
+ except Exception as exc:
+  if browser_fault_kind(exc) not in ('ui_wait',):raise
+  if page.is_closed():raise
+  browser=page.context.browser
+  if browser is None or not browser.is_connected():raise
+  recover_owned_menu()
+  print('Record menu wait failed: type='+type(exc).__name__+' reason='+_reception_browser_error(exc),flush=True)
+  raise ReadinessTimeout('record_menu') from exc
 
 
 def _open_patient_file(page,row):
- before_pages=len(page.context.pages)
- _patient_menu_action(page,row,r'مشاهده پرونده(?: بیمار)?')
- if len(page.context.pages)>before_pages:raise Stop('record_file_opened_new_page','blocked')
- Readiness('patient_file_popup').call(page.locator('.view-ehr-documents:visible').wait_for,state='visible')
- if boghrat_host(page.url)!='app.boghrat.com':raise Stop('record_popup_origin_changed','blocked')
+ # Observe only popups originating from this page, not other workers' tabs.
+ popups=[]
+ def opened(p):popups.append(p)
+ page.on('popup',opened)
+ try:
+  _patient_menu_action(page,row,r'مشاهده پرونده(?: بیمار)?')
+  if popups:raise Stop('record_file_opened_new_page','blocked')
+  try:
+   Readiness('record_file_popup').call(page.locator('.view-ehr-documents:visible').wait_for,state='visible')
+  except Stop:raise
+  except Exception as exc:
+   # Only known transient browser waits qualify. Unknown exceptions,
+   # channel faults and security failures go to their own recovery paths.
+   if browser_fault_kind(exc)!='ui_wait':raise
+   if page.is_closed():raise
+   browser=page.context.browser
+   if browser is None or not browser.is_connected():raise
+   if popups:raise Stop('record_file_opened_new_page','blocked') from exc
+   if boghrat_host(page.url)!='app.boghrat.com':
+    visible_block(page)
+    raise Stop('record_popup_origin_changed','blocked') from exc
+   visible_block(page)
+   print('Record popup wait failed: type='+type(exc).__name__+' reason='+_reception_browser_error(exc),flush=True)
+   raise ReadinessTimeout('record_file_popup') from exc
+  if popups:raise Stop('record_file_opened_new_page','blocked')
+  if boghrat_host(page.url)!='app.boghrat.com':raise Stop('record_popup_origin_changed','blocked')
+ finally:
+  try:page.remove_listener('popup',opened)
+  except Exception:pass
 
 def _click_visible_tab(page,pattern,code):
  rx=re.compile(pattern)
@@ -727,7 +979,9 @@ def _fetch_approved_media(page,raw_url,source_url):
  except MediaError as exc:raise Stop(exc.code)
  for _ in range(6):
   try:response=page.context.request.get(current,timeout=30000,max_redirects=0,headers={'Referer':'https://app.boghrat.com/','Accept':'image/*,application/pdf,*/*;q=0.5'})
-  except Exception:raise Stop('media_download_failed')
+  except Exception as exc:
+   if browser_fault_kind(exc) in ('transport','target_closed'):raise
+   raise Stop('media_download_failed') from exc
   if response.status in (301,302,303,307,308):
    location=response.headers.get('location') or response.headers.get('Location')
    if hasattr(response,'dispose'):response.dispose()
@@ -800,7 +1054,9 @@ def _loaded_visible_image_bytes(page,url):
   if length.isdigit() and int(length)>10*1024*1024:raise Stop('media_file_too_large')
   data=response.body()
  except Stop:raise
- except Exception:return None
+ except Exception as exc:
+  if browser_fault_kind(exc) in ('transport','target_closed'):raise
+  return None
  if not data or len(data)>10*1024*1024:raise Stop('media_file_too_large' if data else 'media_empty_response')
  try:sniff_image_mime(data)
  except MediaError as exc:raise Stop(exc.code)
@@ -833,7 +1089,9 @@ def _visible_media_bytes(page,raw_url,source_url):
    if result.get('error'):raise Stop(result['error'])
    data=base64.b64decode(result['data'],validate=True)
   except Stop:raise
-  except Exception:raise Stop('media_download_failed')
+  except Exception as exc:
+   if browser_fault_kind(exc) in ('transport','target_closed'):raise
+   raise Stop('media_download_failed') from exc
   digest=hashlib.sha256(data).hexdigest()
   return data,hashlib.sha256(('browser-media:'+digest).encode()).hexdigest(),''
  try:url=normalized_media_url(raw,source_url);identity=media_identity_hash(url,source_url)
@@ -850,7 +1108,9 @@ def _visible_media_bytes(page,raw_url,source_url):
   if size.isascii() and size.isdecimal() and int(size)>10*1024*1024:
    raise Stop('media_file_too_large')
   try:data=response.body()
-  except Exception:raise Stop('media_download_failed')
+  except Exception as exc:
+   if browser_fault_kind(exc) in ('transport','target_closed'):raise
+   raise Stop('media_download_failed') from exc
   disposition=response.headers.get('content-disposition','')
   encoded=re.search(r"filename\*\s*=\s*UTF-8''([^;]+)",disposition,re.I)
   plain=re.search(r'filename\s*=\s*(?:"([^"]+)"|([^;]+))',disposition,re.I)
@@ -884,10 +1144,11 @@ def _stage_profile_photo(page,panel,source_url,directory):
   with os.fdopen(fd,'wb') as f:f.write(data)
   return {'status':'ready','temp_path':str(path),'sha256':hashlib.sha256(data).hexdigest()}
  except (Stop,MediaError) as exc:
-  if isinstance(exc,Stop) and exc.status!='error':raise
+  if isinstance(exc,Stop) and (exc.status!='error' or exc.code=='browser_transport_retry'):raise
   if exc.code=='media_svg_placeholder':return {'status':'absent'}
   return {'status':'warning','code':'profile_photo_download'}
- except Exception:
+ except Exception as exc:
+  if browser_fault_kind(exc) in ('transport','target_closed'):raise
   return {'status':'warning','code':'profile_photo_download'}
  finally:
   try:panel.evaluate("(e)=>e.removeAttribute('data-masiha-profile-photo-root')")
@@ -1263,12 +1524,20 @@ def _read_profile_structured_form(content,label):
  return _structured_form_fields(data,label)
 
 
+def _activate_timeline_control(control,deadline):
+ # The reader restores content-visibility before returning its markers.
+ # Scroll the date card first, then verify the exact marked control is visible.
+ if control.count()!=1:raise Stop('timeline_not_ready')
+ deadline.call(control.evaluate,"e=>e.closest('.ehr-date-card').scrollIntoView({block:'center',behavior:'instant'})")
+ deadline.call(control.wait_for,state='visible')
+
+
 def _read_timeline_form(ehr,item):
  page=ehr.page
  deadline=Readiness('timeline_form')
  if page.locator(_FORM_READER).count():raise Stop('timeline_form_popup_ambiguous','blocked')
- control=ehr.locator('[data-masiha-timeline-form="%d-%d"]:visible'%(item['card_index'],item['form_index']))
- if control.count()!=1:raise Stop('timeline_form_structure_unconfirmed','blocked')
+ control=ehr.locator('[data-masiha-timeline-form="%d-%d"]'%(item['card_index'],item['form_index']))
+ _activate_timeline_control(control,deadline)
  deadline.call(control.click)
  reader=page.locator(_FORM_READER).filter(has=page.locator('form-fill:visible'))
  deadline.call(reader.wait_for,state='visible')
@@ -1519,8 +1788,12 @@ def _timeline_snapshot(ehr,history):
  previous=None
  def ready():
   nonlocal previous
+  # Walk the scroll container before materializing the entire timeline.
+  if scroll_timeline(ehr,deadline.call):
+   previous=None
+   return
   snapshot=deadline.call(ehr.evaluate,TIMELINE_JS,False)
-  if snapshot['pending'] or not snapshot['allSelected'] or scroll_timeline(ehr,deadline.call):
+  if snapshot['pending'] or not snapshot['allSelected']:
    previous=None
    return
   result=classify(snapshot,history)
@@ -1531,6 +1804,8 @@ def _timeline_snapshot(ehr,history):
    if deadline.call(ehr.evaluate,TIMELINE_JS,True)==snapshot:return result
    return
   issues=result['issues']
+  if 'timeline_payment_type_unconfirmed' in issues:
+   raise Stop('appointment_identity_conflict','blocked',result.get('details'))
   # Ownership checks are decisive only when loading and count checks have passed.
   if 'timeline_count_unconfirmed' in issues:return
   if 'timeline_attachment_ownership_unconfirmed' in issues:
@@ -1538,7 +1813,7 @@ def _timeline_snapshot(ehr,history):
   if 'timeline_attachment_date_unconfirmed' in issues:
    raise Stop('timeline_attachment_date_unconfirmed','blocked')
   if 'timeline_appointment_identity_unconfirmed' in issues:
-   raise Stop('appointment_identity_conflict','blocked')
+   raise Stop('appointment_identity_conflict','blocked',result.get('details'))
  return deadline.until(ready)
 
 
@@ -1592,7 +1867,8 @@ def _attachment_response(response,source_url):
  # Full Chromium can expose its generated viewer HTML through the network
  # response API. Read the exact opened PDF URL in its own browser origin.
  if (response.headers.get('content-type','').split(';',1)[0].strip().lower()=='application/pdf'
-     and b'<iframe' in data[:4096] and b'type="application/pdf" internalid=' in data[:4096]):
+     and re.search(rb"""<(?:iframe|embed)\b[^>]*type=['"]application/pdf['"][^>]*\binternalid=""",
+                   data[:4096],re.I)):
   if response.request.method!='GET':raise Stop('timeline_download_unconfirmed')
   tab=response.request.frame.page
   encoded=_attachment_operation(tab.evaluate,r"""async ({url,max,timeout})=>{
@@ -1629,6 +1905,10 @@ def _redirect_chain(request):
 def _stage_attachment(data,name,date,code,appointment_date,directory):
  from tempfile import NamedTemporaryFile
  if not data or len(data)>_ATTACHMENT_LIMIT:raise Stop('attachment_bytes_invalid','blocked')
+ try:sniff_image_mime(data)
+ except MediaError as exc:
+  if not data.startswith((b'PK\x03\x04',b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')):
+   raise Stop('attachment_format_unconfirmed','blocked') from exc
  with NamedTemporaryFile(dir=directory,delete=False) as staged:
   staged.write(data)
  return {'temp_path':staged.name,'sha256':hashlib.sha256(data).hexdigest(),
@@ -1728,30 +2008,78 @@ def _capture_attachment_navigation(page,source_url,route,captured,errors):
     except Exception:pass
 
 
-def _timeline_file(page,control,date,code,source_url,directory,appointment_date='',*,restore):
+_SOURCE_EDIT_COUNTS_JS=r"""(r)=>{
+ const doc=r.ownerDocument;
+ const counts={file:0,checkbox:0,text:0,select:0,dirty:0,pagination:0};
+ const pager=x=>{
+  if(!x.matches('input.pg-directGo[type="text"]')||x.getAttribute('ng-enter')!=='set(ctrl.directGo)'||
+     x.getAttribute('ng-model')!=='ctrl.directGo'||x.getAttribute('min')!=='1'||
+     !/^[0-9]+$/.test(x.value)||!/^\d+$/.test(x.getAttribute('max')||''))return false;
+  const side=x.getAttribute('ng-show');
+  if(!['ctrl.leftDirect','ctrl.rightDirect'].includes(side))return false;
+  const item=x.closest(side==='ctrl.leftDirect'?'li[ng-if="ctrl.moreLeft"]':'li[ng-if="ctrl.moreRight"]');
+  const ul=item?.closest('ul');
+  return !!ul&&ul.querySelectorAll('li[role="button"].active').length===1&&
+    !x.closest('form,ng-form,.view-ehr-documents,form-fill,[contenteditable]');
+ };
+ for(const x of doc.querySelectorAll('input,textarea,select')){
+  if(x.disabled||x.readOnly||!x.getClientRects().length)continue;
+  if(x.matches('input[type=file]')){if(x.files.length)counts.file++;continue}
+  if(x.matches('input[type=checkbox],input[type=radio]')){
+   if(!x.closest('.ehrFilterCont')&&x.checked!==x.defaultChecked)counts.checkbox++;
+   continue;
+  }
+  if(x.tagName==='SELECT'){
+   if([...x.options].some(o=>o.selected!==o.defaultSelected)&&[...x.options].some(o=>o.defaultSelected))counts.select++;
+   continue;
+  }
+  if(!x.matches('input[type=hidden],input[type=button],input[type=submit]')&&x.value!==x.defaultValue){
+   if(pager(x))counts.pagination++;else counts.text++;
+  }
+ }
+ counts.dirty=[...doc.querySelectorAll('form.ng-dirty,ng-form.ng-dirty,[data-dirty="true"],[data-unsaved-changes="true"],[contenteditable]:not([contenteditable="false"])')].filter(x=>x.getClientRects().length).length;
+ return counts;
+}"""
+
+def source_edit_counts(page,deadline):
+ counts=deadline.call(page.locator('body').evaluate,_SOURCE_EDIT_COUNTS_JS)
+ if set(counts)!={'file','checkbox','text','select','dirty','pagination'} or any(type(v) is not int or v<0 for v in counts.values()):
+  raise Stop('source_edit_state_unconfirmed','blocked')
+ return counts
+
+def assert_source_clean(page,deadline):
+ counts=source_edit_counts(page,deadline)
+ if any(v for k,v in counts.items() if k!='pagination'):
+  print('Source edit guard: '+json.dumps(counts,separators=(',',':')),flush=True)
+  raise Stop('attachment_source_edits_unconfirmed','blocked')
+ if counts['pagination']:
+  print('Source edit guard: verified navigation-only pagination input',flush=True)
+
+def assert_safe_tab_replacement(page):
+ # Preserve uncertain/edited source tabs. Never close them automatically.
+ deadline=Readiness('tab_replacement_review')
+ assert_source_clean(page,deadline)
+ if page.locator('[role="alertdialog"]:visible').count():
+  raise Stop('recovery_popup_requires_review','blocked')
+ for reader in (
+  page.locator('.mt-panel:visible').filter(has=page.get_by_role('button',name='person اطلاعات شخصی',exact=True)),
+  page.locator('.view-ehr-documents:visible'),
+  page.locator(_FORM_READER).filter(has=page.locator('form-fill:visible'))):
+  if reader.count()>1:raise Stop('recovery_popup_ambiguous','blocked')
+  if reader.count()==1:_assert_recovery_reader(reader,deadline)
+
+def _timeline_file(page,control,date,code,source_url,directory,appointment_date='',*,restore,allow_undated=False):
  from playwright.sync_api import Error as BrowserError
  require_running()
- if not date:raise Stop('attachment_date_unconfirmed','blocked')
+ if not date and not allow_undated:raise Stop('attachment_date_unconfirmed','blocked')
  deadline=Readiness('attachment_control')
  deadline.call(control.scroll_into_view_if_needed)
- clean,href,position=deadline.call(control.evaluate,r"""e=>{
-  const edited=[...document.querySelectorAll('input,textarea,select')].some(x=>{
-   if(x.disabled||x.readOnly||!x.getClientRects().length)return false;
-   if(x.matches('input[type=file]'))return x.files.length>0;
-   if(x.matches('input[type=checkbox],input[type=radio]'))
-    return !x.closest('.ehrFilterCont')&&x.checked!==x.defaultChecked;
-   if(x.tagName==='SELECT')return [...x.options].some(o=>o.selected!==o.defaultSelected)
-      && [...x.options].some(o=>o.defaultSelected);
-   return !x.matches('input[type=hidden],input[type=button],input[type=submit]')&&x.value!==x.defaultValue;
-  });
-  const dirty=[...document.querySelectorAll(
-    'form.ng-dirty,ng-form.ng-dirty,[data-dirty="true"],[data-unsaved-changes="true"],[contenteditable]:not([contenteditable="false"])'
-  )].some(x=>x.getClientRects().length);
+ assert_source_clean(page,deadline)
+ href,position=deadline.call(control.evaluate,r"""e=>{
   const position=[];
   for(let n=e;n;n=n.parentElement)position.push([n.scrollLeft,n.scrollTop]);
-  return [!edited&&!dirty,e.tagName==='A'?e.href:'',[position,scrollX,scrollY]];
+  return [e.tagName==='A'?e.href:'',[position,scrollX,scrollY]];
  }""")
- if not clean:raise Stop('attachment_source_edits_unconfirmed','blocked')
  if href and not href.startswith('javascript:') and href.split('#')[0]!=page.url.split('#')[0]:
   _attachment_url(href,source_url)
   direct=_direct_attachment(page,control,href,source_url)
@@ -1799,6 +2127,7 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
   _capture_attachment_navigation(page,source_url,route,captured,capture_errors)
  page.route('**/*',capture_route)
  try:
+  assert_source_clean(page,Readiness('attachment_source_guard'))
   control.click(timeout=min(5000,_ATTACHMENT_EVENT_MS),no_wait_after=True)
   def completed():
    if capture_errors:raise Stop(capture_errors[0],'blocked')
@@ -1824,8 +2153,9 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
    try:
     _attachment_url(download.url,source_url)
     path=_attachment_operation(download.path)
-    if path.stat().st_size>_ATTACHMENT_LIMIT:raise Stop('media_file_too_large','blocked')
-    data=path.read_bytes()
+    with path.open('rb') as original:
+     data=original.read(_ATTACHMENT_LIMIT+1)
+    if len(data)>_ATTACHMENT_LIMIT:raise Stop('media_file_too_large','blocked')
     name=download.suggested_filename
    except TimeoutError:
     _attachment_operation(download.cancel)
@@ -1834,8 +2164,10 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
     _attachment_operation(download.delete)
   else:
    data,name=_attachment_response(response,source_url)
-  if unexpected_dialog:raise Stop('timeline_download_unconfirmed','blocked')
+  if unexpected_dialog or len(downloads)>1 or len(popups)>1 or len(captured)>1:
+   raise Stop('timeline_download_unconfirmed','blocked')
  except (BrowserError,TimeoutError,OSError) as exc:
+  if browser_fault_kind(exc) in ('transport','target_closed'):raise
   raise Stop('timeline_download_unconfirmed') from exc
  finally:
   page.unroute('**/*',capture_route)
@@ -1859,11 +2191,11 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
  return _stage_attachment(data,name,date,code,appointment_date,directory)
 
 
-def _attachment_markers(controls):
- return controls.evaluate_all("""controls=>controls.map(e=>[
-  e.innerText,e.title,e.getAttribute('aria-label'),e.getAttribute('download'),
+def _attachment_markers(controls,*,timeline=False):
+ return controls.evaluate_all("""(controls,timeline)=>controls.map(e=>[
+  timeline?e.textContent:e.innerText,e.title,e.getAttribute('aria-label'),e.getAttribute('download'),
   e.tagName==='A'&&!/^(?:blob|data|javascript):/.test(e.href)?new URL(e.href).pathname:''
- ])""")
+ ])""",timeline)
 
 
 def _restore_attachment_position(locator,position):
@@ -1919,6 +2251,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
 
   def verify_open_profile(p,personal):
    if source_id_proof:check_panel(module,p,source_id_proof['source_id'])
+   _verify_profile_header(_profile_header(p),row_identity(cells)[1])
    profile=extract_profile(personal)
    if proof and proof.get('profile'):
     if _mobile_profile(personal,cells)!=proof['profile']:
@@ -1969,7 +2302,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
     before=deadline.call(p.inner_text)
     deadline.call(box.click)
     history_first=_history_filter_text(p,box,before,deadline)
-  pages,_=_history_pages(p,first=history_first,accept=_history_ready)
+  pages,_=_history_pages(p,first=history_first,accept=_history_ready,transform=_typed_history_text)
   history='\n\n'.join(pages)
   if _DENIED_SECTION.search(history):raise Stop('section_access_unconfirmed')
   class FormNavigated(Exception):
@@ -1999,7 +2332,9 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
     dates={normalize_jalali_date(d) for d in re.findall(
      r'[0-9۰-۹٠-٩]{4}\s*[/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[/.-]\s*[0-9۰-۹٠-٩]{1,2}',text)}
     date=next(iter(dates)) if len(dates)==1 else ''
-    files.append(_timeline_file(page,control,date,'',c['source_url'],staged,restore=restore_form))
+    file=_timeline_file(page,control,date,'',c['source_url'],staged,restore=restore_form,allow_undated=not date)
+    if not date:file['assignment_basis']='latest_patient_appointment_policy'
+    files.append(file)
     form_files.add(file_key)
     if navigated:raise FormNavigated
    return []
@@ -2029,6 +2364,12 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
   ehr=page.locator('.view-ehr-documents:visible')
   if source_id_proof:check_panel(module,ehr,source_id_proof['source_id'])
   result=_timeline_snapshot(ehr,summary['events'])
+  for item in result.get('observations',()):
+   _clinical_diagnostic(item['reason'],'timeline',item['card_type'],
+                        **{k:v for k,v in item.items() if isinstance(v,int)})
+  repeats=sum(event.get('code_representations',0)>1 and not event.get('appointment_code_conflict')
+              for event in summary['events'])
+  if repeats:_clinical_diagnostic('duplicate_code_representation','history','appointment',card_count=repeats)
   for item in result.get('forms',[]):
    for form_attempt in range(3):
     try:
@@ -2051,24 +2392,26 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
       raise Stop('timeline_position_unconfirmed','blocked')
      print('Timeline form local retry: attempt='+str(form_attempt+2),flush=True)
    record['form_fields']=_merge_timeline_form_fields(record['form_fields'],added)
-  controls=ehr.locator('[data-masiha-timeline-file]:visible')
-  markers=_attachment_markers(controls)
+  controls=ehr.locator('[data-masiha-timeline-file]')
+  markers=_attachment_markers(controls,timeline=True)
   try:
    appointments=merge_appointments(summary['events'],result['appointments'])
   except ValueError as exc:
-   raise Stop(str(exc),'blocked') from exc
+   raise Stop(str(exc),'blocked',getattr(exc,'detail',None)) from exc
   history_finance_mismatch=False
+  history_finance_detail={}
   try:validate_history_finance(summary, appointments)
   except ValueError as exc:
    if str(exc)!='financial_reconciliation_review':raise
    history_finance_mismatch=True
+   history_finance_detail=getattr(exc,'detail',{})
   # Explicitly owned visit attachments first, then date-based assignments.
   # The same bytes already obtained for a verified visit must not get a
   # second, inferred visit association on that date.
-  priority={'explicit':0,'single_appointment':1,'last_appointment_policy':2}
+  priority={'explicit':0,'single_appointment':1,'last_appointment_policy':2,'latest_patient_appointment_policy':4}
   explicit_files=set()
   for item in sorted(result['items'],key=lambda x:priority.get(x.get('assignment_basis'),3)):
-   locator=ehr.locator('[data-masiha-timeline-file="%d-%d-%d"]:visible' %
+   locator=ehr.locator('[data-masiha-timeline-file="%d-%d-%d"]' %
                        (item['card_index'],item['section_index'],item['file_index']))
    if locator.count()!=1:raise Stop('timeline_not_ready')
    def restore_timeline(position):
@@ -2083,13 +2426,15 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
     _open_patient_file(page,file_row())
     if source_id_proof:check_panel(module,ehr,source_id_proof['source_id'])
     if (_timeline_snapshot(ehr,summary['events'])!=result or
-        _attachment_markers(controls)!=markers or locator.count()!=1):
+        _attachment_markers(controls,timeline=True)!=markers or locator.count()!=1):
      raise Stop('timeline_position_unconfirmed','blocked')
     _restore_attachment_position(locator,position)
    for attachment_attempt in range(3):
     try:
+     _activate_timeline_control(locator,Readiness('attachment_control'))
      file=_timeline_file(page,locator,item['date'],item['appointment_code'],
-                         c['source_url'],staged,item['appointment_date'],restore=restore_timeline)
+                         c['source_url'],staged,item['appointment_date'],restore=restore_timeline,
+                         allow_undated=item['assignment_basis']=='latest_patient_appointment_policy')
      break
     except (ReadinessTimeout,Stop) as exc:
      if not source_id_proof or getattr(exc,'local_retry_exhausted',False):raise
@@ -2099,7 +2444,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
      try:
       check_panel(module,ehr,source_id_proof['source_id'])
       assert_list()
-      if locator.count()!=1 or _attachment_markers(controls)!=markers:
+      if locator.count()!=1 or _attachment_markers(controls,timeline=True)!=markers:
        raise Stop('timeline_position_unconfirmed','blocked')
      except Stop as verify_error:
       if verify_error.code in ('operator_pause','session_expired'):raise
@@ -2114,6 +2459,9 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
      wait_to_retry()
    content_key=(file['sha256'],item['date'],item['appointment_date'])
    basis=item.get('assignment_basis')
+   file['assignment_basis']=basis or 'source_general'
+   if basis=='latest_patient_appointment_policy':
+    print('Attachment assignment: latest patient appointment policy; source date preserved if known',flush=True)
    if basis=='last_appointment_policy':
     if content_key in explicit_files:continue
     print('Attachment assignment: last verified appointment of day',flush=True)
@@ -2156,7 +2504,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
   saved=bridge('timeline_save',run_id=RUN,identity=identity,appointments=appointments,
                transactions=summary['transactions'],snapshot=summary['financial_summary'],
                forms=record['form_fields'],files=files,revisit=revisit,profile_photo=profile_photo,
-               history_finance_mismatch=history_finance_mismatch,**review_args)
+               history_finance_mismatch=history_finance_mismatch,history_finance_detail=history_finance_detail,**review_args)
   if saved.get('stop'):raise Stop('operator_pause','paused')
   if saved.get('finance_pending'):
    diagnostic=saved['diagnostic']
@@ -2167,7 +2515,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
   if not saved.get('ok'):
    error=saved.get('error','local_storage_error')
    if error=='timeline_write_retry':raise Stop(error)
-   raise Stop(error,'blocked')
+   raise Stop(error,'blocked',saved.get('detail') or ({'reason':saved['diagnostic']} if saved.get('diagnostic') else None))
   return ''
 
 
@@ -2413,6 +2761,12 @@ def _normalized_mobile(value):
 _PROFILE_MOBILE_LABEL=re.compile(r'(?:شماره[ \t]+)?(?:موبایل|(?:تلفن[ \t]*)?همراه)(?=[ \t:：+0-9(]|$)')
 _PROFILE_NATIONAL_LABEL=re.compile(r'کد[ \t]+ملی[ \t]*[:：]?')
 _PROFILE_NAME_LABEL=re.compile(r'(?:نام و نام خانوادگی|نام بیمار)[ \t]*[:：]')
+_PROFILE_FIELD_START=re.compile(
+ r'^(?:کد[ 	]+ملی|نام و نام خانوادگی|نام بیمار|نام پدر|تاریخ تولد|'
+ r'(?:شماره[ 	]+)?(?:موبایل|تلفن همراه|همراه)|تلفن منزل|معرف|ثبت در بقراط|ثبت در مطب|'
+ r'وضعیت (?:تاهل|تأهل)|شغل|تحصیلات|قد|آدرس|بیماری[ 	]*های خاص)[ 	]*[:：]'
+)
+
 
 
 def _mobile_profile(personal,cells):
@@ -2438,12 +2792,16 @@ def _mobile_profile(personal,cells):
    numbers=mobile_candidates(value)
    if numbers-allowed:return reject('profile_mobile_conflict')
    if re.search(r'[0-9]',value) and not numbers:return reject('profile_mobile_format')
- names=re.findall(_PROFILE_NAME_LABEL.pattern+r'[ \t]*([^\n]+)',fields)
- def person(value):
-  return ' '.join(value.translate(str.maketrans('يك‌','یک ')).split()).casefold()
- for value in names:
+ name_lines=source_text(personal).translate(str.maketrans('يك','یک')).splitlines()
+ for line_no,line in enumerate(name_lines):
+  label=_PROFILE_NAME_LABEL.search(line)
+  if label is None:continue
+  value=line[label.end():].strip()
+  if not value and line_no+1<len(name_lines):
+   continuation=name_lines[line_no+1].strip()
+   if not _PROFILE_FIELD_START.match(continuation):value=continuation
   value=re.split(r'(?:کد[ \t]+ملی|(?:شماره[ \t]+)?(?:موبایل|تلفن همراه|همراه))[ \t]*[:：]',value,1)[0]
-  if value.strip(' \t-—') and person(value)!=person(name):return reject('profile_name_conflict')
+  if value.strip(' \t-—') and not _profile_name_matches(value,name):return reject('profile_name_conflict')
  national=''
  for match in _PROFILE_NATIONAL_LABEL.finditer(fields):
   value=re.match(r'[ \t]*(?:\n[ \t]*)?([0-9][0-9 .-]*)',fields[match.end():])
@@ -2482,8 +2840,29 @@ def _observe_profile(page,c,number,index,snapshot,cells):
   return None
 
 
+def _guard_previous_name_keys(page,snapshot,*,index=None):
+ # A formerly contaminated contact key cannot silently start a second
+ # checkpoint. This is a veto, never evidence for adopting a legacy key.
+ raw_names=patient_rows(page).evaluate_all(
+  "rows=>rows.map(row=>row.querySelector(':scope > td:nth-child(2)')?.innerText.trim()||'')")
+ if len(raw_names)!=len(snapshot) or _page_snapshot(page)!=snapshot:
+  raise Stop('list_changed_resume_review','blocked')
+ aliases=set()
+ for position,(raw,columns) in enumerate(zip(raw_names,snapshot)):
+  if index is not None and position!=index:continue
+  if raw and clean(raw)!=clean(columns[0]):
+   legacy=row_identity(('',raw,*columns[1:]))[0]
+   if legacy!=row_identity(('',*columns))[0]:aliases.add(legacy)
+ if not aliases:return
+ keys=sorted(aliases)
+ result=bridge('legacy_name_state',run_id=RUN,keys=keys)
+ if not result.get('ok'):raise Stop('local_storage_error')
+ if result.get('found'):raise Stop('legacy_patient_name_key_review','blocked')
+
+
 def _observe_page(page,c,number,snapshot):
  progress('identity scan',number)
+ _guard_previous_name_keys(page,snapshot)
  rows=[]
  evidence=[]
  for index,columns in enumerate(snapshot):
@@ -2663,67 +3042,9 @@ def _start_reception_session(context,c):
 
 
 def main():
- global RUN,_LOCATION
- cfg=bridge('config')
- if not cfg.get('active'):return
- if cfg.get('five_tab_pilot') is True:
-  RUN=int(cfg['run']['id'])
-  if not 1<=int(cfg['run']['total_limit'])<=50:raise Stop('parallel_limit_requires_single_tab','blocked')
-  target=pathlib.Path('/opt/masiha-importer/five-tab-pilot-20261207/importer/parallel_pilot.py')
-  if not target.is_file():raise Stop('parallel_pilot_unavailable','blocked')
-  import sys
-  os.execv(sys.executable,[sys.executable,str(target)])
- r=cfg['run'];_LOCATION=(int(r['page_no']),int(r['row_no']));RUN=int(r['id']);c=cfg['connection'];storage=pathlib.Path(cfg['storage']);private=storage/'importer';private.mkdir(mode=0o700,exist_ok=True)
- if os.environ.get('MASIHA_REQUIRE_SOURCE_ID')=='1' and cfg.get('source_id_mode') is not True:raise Stop('source_id_mode_required','blocked')
- lock=open(private/'worker.lock','w')
- try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
- except BlockingIOError:return
- if shutil.disk_usage(storage).free<536870912:raise Stop('disk_space','space')
- for key,host in [('login_url','account.boghrat.com'),('source_url','app.boghrat.com')]:
-  u=urlparse(c[key])
-  if u.scheme!='https' or u.hostname!=host or u.username or u.password or u.port not in (None,443):raise Stop('invalid_origin','blocked')
- # Session profile is private, local to the account and never included in source archives.
- profile=private/('profile-'+r['account_key']);profile.mkdir(mode=0o700,exist_ok=True)
- from playwright.sync_api import sync_playwright
- with sync_playwright() as pw:
-  if not _manual_profile_running(profile):
-   raise Stop('manual_browser_unavailable','blocked')
-  try:
-   browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9222',timeout=10000)
-  except Exception as exc:
-   raise Stop('manual_browser_unavailable','blocked') from exc
-  if len(browser.contexts)!=1:raise Stop('manual_browser_context_ambiguous','blocked')
-  context=browser.contexts[0]
-  page=None
-  try:
-   page=_start_reception_session(context,c)
-   c.pop('password',None)
-   _begin_image_capture(page,c['source_url'])
-   try:
-    if cfg.get('source_id_mode') is True:
-     import source_id_worker,sys
-     source_id_worker.run(sys.modules[__name__],page,c,storage,r)
-    else:traverse(page,c,storage,r)
-   except Stop as exc:
-    if cfg.get('source_id_mode') or exc.code!='previous_patient_unlinked':raise
-    visible_block(page)
-    wait_to_retry()
-    if not _open_reception(page,c,allow_login_redirect=True):raise Stop('session_expired','blocked')
-    traverse(page,c,storage,bridge('state',run_id=RUN)['run'])
-  except Stop:
-   raise
-  except Exception:
-   # Navigation to SSO during a selector wait must surface as a blocked run.
-   if page is not None and not page.is_closed():
-    try:visible_block(page)
-    except Stop:raise
-    except Exception:pass
-   raise
-  finally:
-   if page is not None:
-    page.remove_listener('dialog',_handle_source_dialog)
-    _SOURCE_DIALOGS.pop(page,None)
-    _end_image_capture(page)
+ target=BASE/'parallel_pilot.py'
+ if not target.is_file():raise Stop('parallel_engine_unavailable','blocked')
+ os.execv(sys.executable,[sys.executable,str(target)])
    # Exiting Playwright detaches CDP. Chromium and the tab remain available for login.
 if __name__=='__main__':
  os.umask(0o077)

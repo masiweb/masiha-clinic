@@ -69,10 +69,10 @@ def run_fixed(w,page,c,storage,r):
     if captured>count or (captured!=count and captured%10):raise w.Stop('source_id_target_count','blocked')
     first=min(int(progress['first_open'] or (captured+1)),captured+1)
     first_page=(first-1)//10+1
-    hold_codes={'source_id_legacy_review','source_id_national_conflict','source_id_ownership_conflict',
+    hold_codes={'profile_name_unconfirmed','profile_name_conflict','source_id_legacy_review','legacy_patient_name_key_review','timeline_attachment_ownership_unconfirmed','timeline_attachment_date_unconfirmed','source_id_national_conflict','source_id_ownership_conflict',
                 'admission_form_review','appointment_items_reconciliation_review','appointment_mapping_review',
                 'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
-                'source_id_profile_unconfirmed','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
+                'source_id_profile_unconfirmed','profile_name_unconfirmed','profile_name_conflict','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
     for n in range(first_page,(count+9)//10+1):
         need=min(10,count-(n-1)*10)
         block=bridge_ok(w,'source_id_targets',page=n)['targets']
@@ -99,6 +99,7 @@ def run_fixed(w,page,c,storage,r):
                 try:
                     if list_page(w,page,n,need,expected)!=page_ids:raise w.Stop('source_id_list_changed','blocked')
                     snapshot=w._page_snapshot(page)
+                    w._guard_previous_name_keys(page,snapshot,index=index)
                     cells=w._row_cells(page,index)
                     row=w.patient_rows(page).nth(index)
                     p,personal,_=w._read_profile_tabs(page,index,cells,open_history=False,complete_menu=True,row=row)
@@ -152,7 +153,7 @@ def run_fixed(w,page,c,storage,r):
                             w.wait_to_retry()
                             if not w._open_reception(page,c,allow_login_redirect=True):raise w.Stop('session_expired','blocked')
                             continue
-                    bridge_ok(w,'source_id_hold',ordinal=ordinal,source_id=identifier,error_code=exc.code)
+                    bridge_ok(w,'source_id_hold',ordinal=ordinal,source_id=identifier,error_code=exc.code,detail=exc.detail)
                     print('Source ID review: ordinal=%d code=%s'%(ordinal,exc.code),flush=True)
                     if not w._open_reception(page,c,allow_login_redirect=True):raise w.Stop('session_expired','blocked')
                     if list_page(w,page,n,need,expected)!=page_ids:raise w.Stop('source_id_list_changed','blocked')
@@ -169,22 +170,29 @@ def live_list(w,page,n):
     state=w.wait_rows(page)
     if state=='empty':raise w.Stop('end_of_list','complete')
     previous=None;since=0
+    deadline=w.Readiness('source_id_live_page',n)
     def ready():
         nonlocal previous,since
-        if w.page_number(page)!=n or not w._ready_rows(page):
+        if w.page_number(page)!=n or not w._ready_rows(page,deadline=deadline):
             previous=None;return None
         ids=row_ids(w,page)
         if not 1<=len(ids)<=10:raise w.Stop('source_id_page_unconfirmed','blocked')
         if ids!=previous:
             previous=ids;since=w.time.monotonic();return None
         return ids if w.time.monotonic()-since>=.35 else None
-    return w.Readiness('source_id_live_page',n).until(ready)
+    return deadline.until(ready)
 
-_LIVE_HOLD={'source_id_legacy_review','source_id_national_conflict','source_id_ownership_conflict',
+# Source evidence failures affect a record, not the authenticated account.
+# Do not invent appointment identity, document ownership or dates.
+_LIVE_HOLD={'timeline_attachment_ownership_unconfirmed','timeline_attachment_date_unconfirmed',
+            'timeline_position_unconfirmed','source_id_legacy_review','legacy_patient_name_key_review','timeline_attachment_ownership_unconfirmed','timeline_attachment_date_unconfirmed','source_id_national_conflict','source_id_ownership_conflict',
             'admission_form_review','appointment_items_reconciliation_review','appointment_mapping_review',
             'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
-            'source_id_profile_unconfirmed','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
+            'source_id_profile_unconfirmed','profile_name_unconfirmed','profile_name_conflict','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
 _LIST_MOVED={'source_id_list_changed','list_changed_resume_review'}
+_TAB_REVIEW={'attachment_source_edits_unconfirmed','source_edit_state_unconfirmed',
+             'recovery_popup_requires_review','recovery_popup_ambiguous',
+             'timeline_form_popup_ambiguous','timeline_form_close_unconfirmed'}
 
 def live_record(w,page,c,storage,r,n,ids,target):
     index=int(target['index']);identifier=target['source_id'];ordinal=int(target['ordinal'])
@@ -199,6 +207,13 @@ def live_record(w,page,c,storage,r,n,ids,target):
     if target['finance_status']=='pending' and target['error_code']=='finance_review_pending':return
     loc=dict(ordinal=ordinal,source_id=identifier,page=n,row=index)
     observed=False
+    phase='list'
+    def hold_for_tab_review(exc):
+        # The target is already bound to the admitted immutable ID. Do not
+        # navigate, close or dismiss a source tab with unconfirmed edits.
+        bridge_ok(w,'source_id_hold',**loc,error_code=exc.code,detail=getattr(exc,'detail',None) or {'stage':getattr(exc,'stage','record_recovery')})
+        exc.record_held=True
+        print('Source ID review: ordinal=%d code=%s; tab preserved'%(ordinal,exc.code),flush=True)
     def recover():
         try:
             if not w._open_reception(page,c,allow_login_redirect=True):
@@ -208,11 +223,35 @@ def live_record(w,page,c,storage,r,n,ids,target):
             # Once a chart is bound, persist the failure before exiting.
             # If the list itself cannot be recovered, stop safely instead of
             # restarting the whole chart in a timer loop.
-            if observed:
+            if observed or phase=='record':
                 bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_record_recovery')
             exc.retry_exhausted=True
             raise
+        except w.Stop as exc:
+            if exc.code in _TAB_REVIEW and (observed or phase=='record'):
+                hold_for_tab_review(exc)
+            raise
+    def handle_wait(exc,attempt):
+        stage=getattr(exc,'stage','record_browser_wait' if phase=='record' else 'source_id_live_page')
+        if not isinstance(exc,w.ReadinessTimeout):
+            exc=w.ReadinessTimeout(stage,n,index)
+        print('Source ID UI retry: ordinal=%d stage=%s attempt=%d'%(ordinal,stage,attempt+1),flush=True)
+        if attempt==3 or getattr(exc,'local_retry_exhausted',False):
+            if not record_timeout(exc):
+                if observed or phase=='record':
+                    bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_record_recovery')
+                exc.retry_exhausted=True
+                raise exc
+            code='readiness_timeout_'+re.sub(r'[^a-z0-9_]','_',stage.lower())[:60]
+            bridge_ok(w,'source_id_hold',**loc,error_code=code,detail={'stage':stage,'attempt':attempt+1})
+            print('Source ID review: ordinal=%d code=%s'%(ordinal,code),flush=True)
+            recover()
+            return True
+        w.wait_to_retry()
+        recover()
+        return False
     for attempt in range(4):
+        phase='list'
         try:
             if w.page_number(page)!=n or not w._ready_rows(page) or row_ids(w,page)!=ids:
                 if live_list(w,page,n)!=ids:raise w.Stop('source_id_list_changed','blocked')
@@ -225,6 +264,8 @@ def live_record(w,page,c,storage,r,n,ids,target):
                 if not live['record_id'] or not live['native_verified']:raise w.Stop('source_id_mapping_missing','blocked')
                 return
             if live['finance_status']=='pending' and live['error_code']=='finance_review_pending':return
+            phase='record'
+            w._guard_previous_name_keys(page,snapshot,index=index)
             revisit=live['status']=='incomplete'
             marker=w.uuid.uuid4().hex
             row=w.patient_rows(page).nth(index)
@@ -257,26 +298,25 @@ def live_record(w,page,c,storage,r,n,ids,target):
             print('Source ID result: ordinal=%d status=%s'%(ordinal,error or 'complete'),flush=True)
             return
         except (w.ReadinessTimeout,BrowserTimeout) as exc:
-            if attempt==3 or getattr(exc,'local_retry_exhausted',False):
-                if not record_timeout(exc):
-                    if observed and isinstance(exc,w.ReadinessTimeout):
-                        bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_record_recovery')
-                        exc.retry_exhausted=True
-                    raise
-                code='readiness_timeout_'+re.sub(r'[^a-z0-9_]','_',exc.stage.lower())[:60]
-                bridge_ok(w,'source_id_hold',**loc,error_code=code)
-                print('Source ID review: ordinal=%d code=%s'%(ordinal,code),flush=True)
-                recover();return
-            w.wait_to_retry();recover()
+            if handle_wait(exc,attempt):return
         except w.Stop as exc:
+            if exc.code in _TAB_REVIEW:
+                if phase=='record':hold_for_tab_review(exc)
+                raise
             if exc.code in _LIST_MOVED:raise
             if exc.code not in _LIVE_HOLD:
                 if not w._can_retry_record(exc):raise
                 if attempt<3:
                     w.wait_to_retry();recover();continue
-            bridge_ok(w,'source_id_hold',**loc,error_code=exc.code)
+            bridge_ok(w,'source_id_hold',**loc,error_code=exc.code,detail=getattr(exc,'detail',None) or {'stage':getattr(exc,'stage',phase)})
             print('Source ID review: ordinal=%d code=%s'%(ordinal,exc.code),flush=True)
             recover();return
+        except Exception as exc:
+            # Browser waits outside Readiness (e.g. locator.count/evaluate)
+            # are covered too. Never reinterpret parser, DB, identity,
+            # unknown browser or transport failures as successful extraction.
+            if w.browser_fault_kind(exc)!='ui_wait':raise
+            if handle_wait(exc,attempt):return
 
 def run(w,page,c,storage,r):
     state=bridge_ok(w,'source_id_live_init')

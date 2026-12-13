@@ -43,12 +43,31 @@ function sourceIdRoute(array $run,array $verified,string $sourceId,array $appoin
   $code=(string)($event['code']??'');
   timelineRequire(preg_match('/^\d{1,40}$/D',$code)===1,'appointment_identity_conflict');
   $date=timelineDate($event['date']);
-  foreach(q('SELECT record_id,source_date FROM boghrat_appointment_identity WHERE account_key=? AND appointment_code=? FOR UPDATE',[$account,$code])->fetchAll() as $hit){
-   timelineRequire($hit['source_date']===$date,'appointment_identity_conflict');
-   $owners[(int)$hit['record_id']]=true;
-  }
-  foreach(q('SELECT e.record_id,e.event_date FROM import_patient_events e JOIN import_records r ON r.id=e.record_id WHERE r.account_key=? AND e.appointment_code=? FOR UPDATE',[$account,$code])->fetchAll() as $hit){
-   timelineRequire($hit['event_date']===$date,'appointment_identity_conflict');
+  // Appointment codes corroborate independently identified ownership.
+  // A code from another already-bound patient cannot route this chart.
+  $hits=q("SELECT a.record_id,a.source_date,r.pid,r.national_id,r.mobile,r.display_name
+      FROM boghrat_appointment_identity a JOIN import_records r ON r.id=a.record_id
+      WHERE a.account_key=? AND a.appointment_code=?
+      UNION ALL
+      SELECT r.id,e.event_date,r.pid,r.national_id,r.mobile,r.display_name
+      FROM import_patient_events e JOIN import_records r ON r.id=e.record_id
+      WHERE r.account_key=? AND e.appointment_code=?",
+      [$account,$code,$account,$code])->fetchAll();
+  foreach($hits as $hit){
+   if($mapped){
+    if((int)$hit['record_id']!==(int)$mapped['record_id'])continue;
+   }else{
+    $other=q('SELECT 1 FROM boghrat_patient_source_ids WHERE account_key=? AND record_id=? FOR UPDATE',
+             [$account,$hit['record_id']])->fetchColumn();
+    if($other)continue;
+    $patient=$hit['pid']?q('SELECT * FROM patients WHERE pid=? FOR UPDATE',[$hit['pid']])->fetch():null;
+    $national=$verified['national'];
+    $sameNational=$national!=='' && ($hit['national_id']===$national || ($patient['national_id']??null)===$national);
+    // A name/phone pair can be shared. Reusing an unbound legacy chart
+    // requires an independently verified national ID in addition to the visit.
+    if(!$sameNational)continue;
+   }
+   timelineAppointmentRequire($hit['source_date']===$date,'mapped_date_mismatch',$event);
    $owners[(int)$hit['record_id']]=true;
   }
  }

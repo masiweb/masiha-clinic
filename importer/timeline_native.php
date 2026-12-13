@@ -3,7 +3,7 @@ require_once __DIR__.'/mobile_identity.php';
 require_once __DIR__.'/source_id_native.php';
 /** Native-only historical writes. The bridge owns a single transaction per patient. */
 final class TimelineReview extends RuntimeException {
- public function __construct(string $code,public readonly ?string $diagnostic=null) {
+ public function __construct(string $code,public readonly ?string $diagnostic=null,public readonly ?array $detail=null) {
   parent::__construct($code);
  }
 }
@@ -14,6 +14,9 @@ function timelineFinanceRequire(bool $condition,string $diagnostic): void {
 
 function timelineRequire(bool $condition, string $code): void {
  if (!$condition) throw new TimelineReview($code);
+}
+function timelineAppointmentRequire(bool $condition,string $reason,array $event,array $extra=[] ,string $code='appointment_identity_conflict'):void{
+ if(!$condition)throw new TimelineReview($code,null,['reason'=>$reason,'section'=>'destination','appointment_code'=>(string)($event['code']??''),'date'=>(string)($event['date']??'')]+$extra);
 }
 function timelineHash(array $value): string {
  return hash('sha256', json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
@@ -141,34 +144,74 @@ function timelineAppointmentStatus(string $label):string{
  return $code;
 }
 
+function timelineHistoryReview(string $account,int $pid,string $code): array|false {
+ $scoped=hash('sha256',json_encode([$account,$code,$pid],JSON_THROW_ON_ERROR));
+ $legacy=hash('sha256',json_encode([$account,$code],JSON_THROW_ON_ERROR));
+ return q('SELECT pid,decision,session_id FROM visit_history_links WHERE pid=? AND source_hash IN (?,?)
+           ORDER BY source_hash=? DESC LIMIT 1 FOR UPDATE',[$pid,$scoped,$legacy,$scoped])->fetch();
+}
+
+function timelinePractitionerKey(string $name):string {
+ $name=trim(preg_replace('/[\s\x{200C}]+/u',' ',str_replace(['ي','ك'],['ی','ک'],$name)));
+ return mb_strtolower(preg_replace('/^(?:(?:آقای|خانم|آقا|دکتر) )+/u','',$name));
+}
+
+function timelinePractitioner(string $name):int {
+ $key=timelinePractitionerKey($name);
+ timelineRequire($key!=='','appointment_practitioner_unconfirmed');
+ $explicit=[];
+ foreach(q("SELECT s.id,src.source_name FROM import_source_practitioner_map m
+      JOIN import_source_practitioners src ON src.id=m.source_practitioner_id
+      JOIN staff s ON s.id=m.staff_id WHERE s.role='therapist' AND s.deleted=0")->fetchAll() as $row)
+  if(timelinePractitionerKey($row['source_name'])===$key)$explicit[(int)$row['id']]=true;
+ $matches=$explicit;
+ if(!$matches){
+  foreach(q("SELECT id,name FROM staff WHERE role='therapist' AND deleted=0")->fetchAll() as $row)
+   if(timelinePractitionerKey($row['name'])===$key)$matches[(int)$row['id']]=true;
+ }
+ if(count($matches)!==1)
+  throw new TimelineReview('practitioner_mapping_review',null,
+   ['reason'=>$matches?'ambiguous_practitioner_mapping':'unmapped_practitioner',
+    'stage'=>'practitioner_mapping','section'=>'destination','card_type'=>'appointment','candidate_count'=>count($matches)]);
+ return (int)array_key_first($matches);
+}
+
 function timelineSession(array $event,int $recordId,int $pid,array $run,string $clinicName): array {
  $code=(string)$event['code'];
- timelineRequire(preg_match('/^\d{1,40}$/D',$code)===1,'appointment_identity_conflict');
+ timelineAppointmentRequire(preg_match('/^\d{1,40}$/D',$code)===1,'invalid_code',$event);
  $date=timelineDate($event['date']);
  $status=timelineAppointmentStatus((string)($event['status']??''));
 
- $map=q('SELECT record_id,session_id,source_date FROM boghrat_appointment_identity WHERE account_key=? AND appointment_code=? FOR UPDATE',
-        [$run['account_key'],$code])->fetch();
- $foreign=q('SELECT 1 FROM import_patient_events e JOIN import_records r ON r.id=e.record_id
-             WHERE r.account_key=? AND e.appointment_code=? AND (r.pid IS NULL OR r.pid<>?) LIMIT 1',
-             [$run['account_key'],$code,$pid])->fetchColumn();
- timelineRequire(!$foreign,'appointment_identity_conflict');
- $review=q('SELECT pid,decision,session_id FROM visit_history_links WHERE source_hash=? FOR UPDATE',
-           [hash('sha256',json_encode([$run['account_key'],$code],JSON_THROW_ON_ERROR))])->fetch();
- timelineRequire(!$review || (int)$review['pid']===$pid,'appointment_identity_conflict');
- if ($map) timelineRequire((int)$map['record_id']===$recordId && $map['source_date']===$date,'appointment_identity_conflict');
+ $map=q('SELECT record_id,session_id,source_date,source_practitioner,source_practitioner_role FROM boghrat_appointment_identity WHERE account_key=? AND pid=? AND appointment_code=? FOR UPDATE',
+        [$run['account_key'],$pid,$code])->fetch();
+ $review=timelineHistoryReview($run['account_key'],$pid,$code);
+ $practitioner=trim((string)($event['practitioner']??''));
+ $role=($event['practitioner_role']??'');
+ timelineRequire(in_array($role,['','doctor','therapist'],true) && mb_strlen($practitioner)<=255,'appointment_practitioner_unconfirmed');
+ if(!empty($map['source_practitioner']) && $practitioner!=='')
+  timelineAppointmentRequire(timelinePractitionerKey($map['source_practitioner'])===timelinePractitionerKey($practitioner),
+   'appointment_field_mismatch',$event,['field'=>'practitioner'],'appointment_evidence_conflict');
+ if(!empty($map['source_practitioner_role']) && $role!=='')
+  timelineAppointmentRequire($map['source_practitioner_role']===$role,'appointment_field_mismatch',
+   $event,['field'=>'practitioner_role'],'appointment_evidence_conflict');
+ if ($map) {timelineAppointmentRequire((int)$map['record_id']===$recordId,'mapped_record_mismatch',$event);timelineAppointmentRequire($map['source_date']===$date,'mapped_date_mismatch',$event,['previous_date'=>$map['source_date']]);}
  $existing=(int)($map['session_id']??((($review['decision']??'')==='native')?$review['session_id']:0));
  if ($existing) {
   $session=q('SELECT s.*,e.pid FROM physio_sessions s JOIN physio_episodes e ON e.id=s.episode_id WHERE s.id=? FOR UPDATE',[$existing])->fetch();
-  timelineRequire($session && (int)$session['pid']===$pid && substr($session['starts_at'],0,10)===$date &&
-    (!$status || $session['status']===$status),'appointment_identity_conflict');
+  timelineAppointmentRequire((bool)$session,'mapped_session_missing',$event);
+  timelineAppointmentRequire((int)$session['pid']===$pid,'mapped_session_owner_mismatch',$event);
+  if($practitioner!=='' && empty($map['source_practitioner']))
+   timelineAppointmentRequire((int)$session['therapist_id']===timelinePractitioner($practitioner),
+    'appointment_field_mismatch',$event,['field'=>'practitioner'],'appointment_evidence_conflict');
+  timelineAppointmentRequire(substr($session['starts_at'],0,10)===$date,'mapped_date_mismatch',$event,['previous_date'=>substr($session['starts_at'],0,10)]);
+  timelineAppointmentRequire(!$status || $session['status']===$status,'appointment_field_mismatch',$event,['field'=>'status']);
   if (!empty($event['time'])) timelineRequire(substr($session['starts_at'],11)===timelineTime($event['time']),'appointment_evidence_conflict');
   if ($session['ends_at']===null && ($end=timelineAppointmentEnd($event,$session['starts_at']))!==null) {
    q('UPDATE physio_sessions SET ends_at=? WHERE id=? AND ends_at IS NULL',[$end,$existing]);
    $session['ends_at']=$end;
   }
  } else {
-  timelineRequire(!$review || $review['decision']!=='exclude','appointment_identity_conflict');
+  timelineAppointmentRequire(!$review || $review['decision']!=='exclude','review_excluded',$event);
   timelineRequire($status!=='','appointment_status_unconfirmed');
   // An unmapped same-day native session requires a reviewed source-code link.
   $unmapped=q('SELECT s.id FROM physio_sessions s JOIN physio_episodes e ON e.id=s.episode_id
@@ -177,13 +220,7 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
      [$pid,$date,$date])->fetchColumn();
   timelineRequire(!$unmapped,'appointment_mapping_review');
   $start=$date.' '.timelineTime($event['time']??'');
-  $practitioner=trim($event['practitioner']??'');
-  timelineRequire($practitioner!=='','appointment_practitioner_unconfirmed');
-  $staff=q("SELECT DISTINCT s.id FROM staff s LEFT JOIN import_source_practitioner_map m ON m.staff_id=s.id
-      LEFT JOIN import_source_practitioners src ON src.id=m.source_practitioner_id
-      WHERE s.role='therapist' AND s.deleted=0 AND (s.name=? OR src.normalized_key=?)",
-      [$practitioner,importSourceKey($practitioner)])->fetchAll(PDO::FETCH_COLUMN);
-  timelineRequire(count($staff)===1,'practitioner_mapping_review');
+  $staffId=timelinePractitioner($practitioner);
   $clinics=q('SELECT c.id FROM boghrat_timeline_clinics m JOIN clinics c ON c.id=m.clinic_id WHERE m.account_key=?',
       [$run['account_key']])->fetchAll(PDO::FETCH_COLUMN);
   if (!$clinics) $clinics=q('SELECT id FROM clinics WHERE name=?',[$clinicName])->fetchAll(PDO::FETCH_COLUMN);
@@ -195,16 +232,18 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
   $prices=array_column($items,'amount_toman');
   $price=count($prices)===count($items) && !in_array(null,$prices,true)?array_sum($prices):0;
   q("INSERT INTO physio_sessions(episode_id,therapist_id,starts_at,ends_at,room,status,treatment,notes,created_by,clinic_id,service_id,price_snapshot)
-     VALUES(?,?,?,?,'',?,'',?,?,?,?,?)",[$episode,$staff[0],$start,$end,$status,(string)($event['notes']??''),
+     VALUES(?,?,?,?,'',?,'',?,?,?,?,?)",[$episode,$staffId,$start,$end,$status,(string)($event['notes']??''),
      $run['created_by'],$clinics[0],$service['id']??null,max(0,$price)]);
   $existing=timelineLastId();
   $session=['id'=>$existing,'episode_id'=>$episode,'starts_at'=>$start];
  }
  if (!$map) {
-  timelineRequire(!q('SELECT 1 FROM boghrat_appointment_identity WHERE session_id=?',[$existing])->fetchColumn(),
-     'appointment_identity_conflict');
-  q('INSERT INTO boghrat_appointment_identity(account_key,appointment_code,record_id,session_id,source_date) VALUES(?,?,?,?,?)',
-    [$run['account_key'],$code,$recordId,$existing,$date]);
+  timelineAppointmentRequire(!q('SELECT 1 FROM boghrat_appointment_identity WHERE session_id=?',[$existing])->fetchColumn(),'session_already_mapped',$event);
+  q('INSERT INTO boghrat_appointment_identity(account_key,pid,appointment_code,record_id,session_id,source_date,source_practitioner,source_practitioner_role) VALUES(?,?,?,?,?,?,?,?)',
+    [$run['account_key'],$pid,$code,$recordId,$existing,$date,$practitioner?:null,$role?:null]);
+ }elseif($practitioner!=='' && empty($map['source_practitioner'])){
+  q('UPDATE boghrat_appointment_identity SET source_practitioner=?,source_practitioner_role=? WHERE session_id=?',
+    [$practitioner,$role?:null,$existing]);
  }
  return $session;
 }
@@ -258,7 +297,7 @@ function timelineItems(array $event,array $session,int $recordId,int $pid): void
  }
 }
 
-function timelineFinance(array $transactions,array $snapshot,array $sessions,int $pid,int $recordId,int $actor): string {
+function timelineFinance(array $transactions,array $snapshot,array $sessions,int $pid,int $recordId,int $actor,array $events=[]): string {
  $postings=[];$totals=['service_charge'=>0,'discount'=>0,'payment'=>0,'refund'=>0];
  foreach ($transactions as $tx) {
   if (!empty($tx['is_snapshot'])) continue;
@@ -286,7 +325,7 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   }
   timelineFinanceRequire((bool)$date,'finance_transaction_date');
   $session=$sessions[$code]??null;
-  timelineFinanceRequire(($session && substr($session['starts_at'],0,10)===$date) ||
+  timelineFinanceRequire(($session && (in_array($type,['payment','refund'],true) || substr($session['starts_at'],0,10)===$date)) ||
     ($code==='' && in_array($type,['payment','refund','discount'],true)),'finance_allocation_appointment');
   $postings[]=[$type,$code,$date,$amount,mb_substr(trim($tx['method']??''),0,100)];
   $totals[$type]+=$amount;
@@ -324,8 +363,20 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   return $fingerprint;
  }
  $balance=$totals['service_charge']-$totals['discount']-$totals['payment']+$totals['refund'];
+ foreach(['service_revenue_toman','goods_revenue_toman'] as $field)
+  if(isset($snapshot[$field]))timelineFinanceRequire(is_int($snapshot[$field]) && $snapshot[$field]>=0 &&
+       $snapshot[$field]<=$totals['service_charge'],'finance_snapshot_revenue');
  if (isset($snapshot['service_revenue_toman'],$snapshot['goods_revenue_toman']))
   timelineFinanceRequire((int)$snapshot['service_revenue_toman']+(int)$snapshot['goods_revenue_toman']===$totals['service_charge'],'finance_snapshot_revenue');
+ $services=0;$goods=0;
+ foreach($events as $event){
+  $services+=(int)($event['verified_service_charge_toman']??0);
+  $goods+=(int)($event['verified_goods_charge_toman']??0);
+ }
+ if($services+$goods===$totals['service_charge']){
+  timelineFinanceRequire(!isset($snapshot['service_revenue_toman']) || $snapshot['service_revenue_toman']===$services,'finance_snapshot_revenue');
+  timelineFinanceRequire(!isset($snapshot['goods_revenue_toman']) || $snapshot['goods_revenue_toman']===$goods,'finance_snapshot_revenue');
+ }
  foreach (['payment'=>'payments_toman','refund'=>'refunds_toman','discount'=>'discounts_toman'] as $type=>$field)
   if (isset($snapshot[$field])) timelineFinanceRequire((int)$snapshot[$field]===$totals[$type],'finance_snapshot_total');
  timelineFinanceRequire($snapshotBalance===null || $snapshotBalance===$balance,'finance_snapshot_balance');
@@ -381,7 +432,8 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   $episode=(int)($sessions[$code]['episode_id']??0);
   $base=timelineHash([$code,$date,$amount,$method]);
   $key=timelineHash([$base,$counts[$base]=($counts[$base]??0)+1]);
-  $matches=array_values(array_filter($native,fn($p)=>$p['payment_date']===$date && (int)$p['amount_toman']===$amount));
+  $matches=array_values(array_filter($native,fn($p)=>$p['payment_date']===$date && (int)$p['amount_toman']===$amount
+    && $episode===(int)$p['episode_id'] && $method!=='' && $method===$p['reference']));
   if ($matches) {
    timelineFinanceRequire(count($matches)===1 && $episode===(int)$matches[0]['episode_id'] &&
       $method!=='' && $method===$matches[0]['reference'] && $counts[$base]===1,'finance_existing_payment');
@@ -437,12 +489,42 @@ function timelineForms(array $fields,int $recordId,int $pid): void {
  }
 }
 
-function timelineDocument(array $file,array $sessions,int $recordId,int $pid,array $paths,array &$created): int {
- $date=timelineDate($file['date']);
+function timelineDocumentAssociation(array $file,array $sessions): array {
+ $basis=(string)($file['assignment_basis']??'');
+ $fallback=$basis==='latest_patient_appointment_policy';
+ $dateText=(string)($file['date']??'');
+ $date=$dateText!==''?MasihaJalali::fromPersianDate($dateText):null;
+ if(!$date){
+  timelineRequire($fallback,'source_date_unconfirmed');
+  $date=null;
+  $dateText='';
+ }
  $code=(string)$file['code'];
- $session=$sessions[$code]??null;
- timelineRequire($code==='' || ($session && substr($session['starts_at'],0,10)===timelineDate($file['appointment_date'])),'attachment_ownership_unconfirmed');
- $sessionId=$session?(int)$session['id']:null;
+ $session=null;
+ if($fallback){
+  timelineRequire($code==='' && (string)($file['appointment_date']??'')==='','attachment_ownership_unconfirmed');
+  // The sessions map is constructed inside the current verified patient's
+  // transaction. Choose the most recent starts_at; ID breaks equal-time ties.
+  foreach($sessions as $candidateCode=>$candidate){
+   if($session===null || [$candidate['starts_at'],(int)$candidate['id']]>[$session['starts_at'],(int)$session['id']]){
+    $session=$candidate;
+    $code=(string)$candidateCode;
+   }
+  }
+  $basis=$session?'latest_patient_appointment_policy':'general_no_appointment_policy';
+ }else{
+  $session=$sessions[$code]??null;
+  timelineRequire($code==='' || ($session && substr($session['starts_at'],0,10)===timelineDate($file['appointment_date'])),'attachment_ownership_unconfirmed');
+  $basis=$code!==''?($basis?:'source_appointment'):'source_general';
+ }
+ return ['date'=>$date,'date_text'=>$dateText,'code'=>$code,'session_id'=>$session?(int)$session['id']:null,
+         'basis'=>$basis,'source_code'=>$fallback?null:($code?:null)];
+}
+
+function timelineDocument(array $file,array $sessions,int $recordId,int $pid,array $paths,array &$created): int {
+ $association=timelineDocumentAssociation($file,$sessions);
+ $date=$association['date'];$code=$association['code'];$sessionId=$association['session_id'];
+ $basis=$association['basis'];
  $name=mb_substr(basename(str_replace('\\','/',(string)$file['name'])),0,255);
  $temp=realpath($file['temp_path']);
  $tmpRoot=realpath($paths['tmp']);
@@ -481,14 +563,14 @@ function timelineDocument(array $file,array $sessions,int $recordId,int $pid,arr
   if (!chmod($target,0600)) throw new RuntimeException('attachment_permissions');
   q("INSERT INTO physio_patient_documents(pid,title,storage_name,mime,bytes,created_at,storage_area,source_system,
      source_record_id,source_date_jalali,source_appointment_code,content_sha256)
-     VALUES(?,?,?,?,?,?,'boghrat-import','boghrat',?,?,?,?)",[$pid,
+     VALUES(?,?,?,?,?,COALESCE(?,NOW()),'boghrat-import','boghrat',?,?,?,?)",[$pid,
      mb_substr($name?:importMediaTitle(['source_scope'=>$code?'appointment':'documents','appointment_code'=>$code,
-       'source_date_jalali'=>$file['date']]),0,150),$storageName,$mime,$bytes,$date,$recordId,$file['date'],$code,$sha]);
+       'source_date_jalali'=>$association['date_text']]),0,150),$storageName,$mime,$bytes,$date,$recordId,$association['date_text']?:null,$association['source_code'],$sha]);
   $documentId=timelineLastId();
  }
- q('INSERT INTO boghrat_document_occurrences(record_id,occurrence_key,document_id,session_id,source_date,original_name)
-    VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE occurrence_key=VALUES(occurrence_key)',
-    [$recordId,$key,$documentId,$sessionId,$date,$name]);
+ q('INSERT INTO boghrat_document_occurrences(record_id,occurrence_key,document_id,session_id,source_date,original_name,assignment_basis)
+    VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE occurrence_key=VALUES(occurrence_key)',
+    [$recordId,$key,$documentId,$sessionId,$date,$name,$basis]);
  if ($sessionId) q('INSERT INTO physio_session_documents(session_id,document_id) VALUES(?,?)
     ON DUPLICATE KEY UPDATE document_id=VALUES(document_id)',[$sessionId,$documentId]);
  return $document?0:(int)$bytes;
@@ -513,7 +595,7 @@ function timelineLinkArchivedDocuments(int $recordId,int $pid,array $sessions): 
  }
 }
 
-function timelineQueueFinance(array $run,array $identity,int $recordId,int $pid,string $diagnostic,int $checkpointId,bool $revisit): string {
+function timelineQueueFinance(array $run,array $identity,int $recordId,int $pid,string $diagnostic,int $checkpointId,bool $revisit,array $detail=[]): string {
  $account=$run['account_key'];
  $key=$identity['source_key'];
  q("INSERT INTO import_finance_reviews(case_ref,account_key,source_key,run_id,page_no,row_no,record_id,pid,
@@ -524,6 +606,12 @@ function timelineQueueFinance(array $run,array $identity,int $recordId,int $pid,
  $ref=q('SELECT case_ref FROM import_finance_reviews WHERE account_key=? AND source_key=?',[$account,$key])->fetchColumn();
  q("UPDATE import_checkpoints SET page_no=?,row_no=?,status='incomplete',error_code='finance_review_pending',revisited=? WHERE id=?",
    [$identity['page'],$identity['row'],(int)$revisit,$checkpointId]);
+ $reason=str_starts_with($diagnostic,'finance_snapshot')?'cumulative_snapshot_mismatch':
+   (($detail['reason']??'')==='cumulative_snapshot_mismatch'?'cumulative_snapshot_mismatch':'financial_transaction_mismatch');
+ $kind=$reason==='cumulative_snapshot_mismatch'?'snapshot':'payment';
+ $details=json_encode([['stage'=>'financial_reconciliation','section'=>'finance','reason'=>$reason,
+                        'card_type'=>$kind,'transaction_count'=>max(0,(int)($detail['transaction_count']??0))]],JSON_THROW_ON_ERROR);
+ q("UPDATE import_checkpoints SET error_detail=? WHERE id=?",[$details,$checkpointId]);
  if(!$revisit)q('UPDATE import_runs SET page_no=?,row_no=? WHERE id=?',[$identity['page'],$identity['row']+1,$run['id']]);
  return $ref;
 }
@@ -660,8 +748,8 @@ function timelineSave(array $input,int $runId): array {
     sort($keys,SORT_STRING);
     $withItems[]=[$event['code'],$field,$keys];
    }
-   $reviewHash=hash('sha256',json_encode([$run['account_key'],(string)$event['code']],JSON_THROW_ON_ERROR));
-   if (q("SELECT 1 FROM visit_history_links WHERE source_hash=? AND session_id IS NOT NULL",[$reviewHash])->fetchColumn())
+   $review=timelineHistoryReview($run['account_key'],$pid,(string)$event['code']);
+   if (!empty($review['session_id']))
     $known[]=$event;
    else $new[]=$event;
   }
@@ -677,7 +765,7 @@ function timelineSave(array $input,int $runId): array {
   $dependent=[];
   foreach ([...$known,...$new] as $event) {
    $code=$event['code'];
-   timelineRequire(!isset($sessions[$code]) && !isset($dependent[$code]),'appointment_identity_conflict');
+   timelineAppointmentRequire(!isset($sessions[$code]) && !isset($dependent[$code]),'duplicate_code_in_save',$event);
    if($historyMismatch || isset($allocated[$code]) || !empty($event['service_items']) || !empty($event['goods_items']))
     $dependent[$code]=$event;
    else $sessions[$code]=timelineSession($event,$recordId,$pid,$run,$connection['clinic_name']);
@@ -691,7 +779,7 @@ function timelineSave(array $input,int $runId): array {
     $sessions[$code]=timelineSession($event,$recordId,$pid,$run,$connection['clinic_name']);
     timelineItems($event,$sessions[$code],$recordId,$pid);
    }
-   $finance=timelineFinance($input['transactions'],$input['snapshot'],$sessions,$pid,$recordId,(int)$run['created_by']);
+   $finance=timelineFinance($input['transactions'],$input['snapshot'],$sessions,$pid,$recordId,(int)$run['created_by'],$input['appointments']);
   } catch(TimelineReview $exception){
    if($exception->diagnostic===null)throw $exception;
    $diagnostic=$exception->diagnostic;
@@ -707,14 +795,14 @@ function timelineSave(array $input,int $runId): array {
      EXISTS (SELECT 1 FROM boghrat_document_occurrences o WHERE o.document_id=physio_patient_documents.id)
      AND NOT EXISTS (SELECT 1 FROM import_media m WHERE m.document_id=physio_patient_documents.id))")->fetchColumn();
   foreach ($input['files'] as $file) {
-   if($diagnostic!==null && isset($dependent[$file['code']]))continue;
+   if($diagnostic!==null && (isset($dependent[$file['code']]) || (($file['assignment_basis']??'')==='latest_patient_appointment_policy' && $dependent)))continue;
    $used+=timelineDocument($file,$sessions,$recordId,$pid,$paths,$created);
    timelineRequire((!(int)$run['storage_mb'] || $used<=(int)$run['storage_mb']*1048576) &&
                     disk_free_space($config['storage'])>=536870912,'media_storage_limit');
   }
   timelineLinkArchivedDocuments($recordId,$pid,$sessions);
   if($diagnostic!==null){
-   $ref=timelineQueueFinance($run,$identity,$recordId,$pid,$diagnostic,(int)$entry['id'],!empty($input['revisit']));
+   $ref=timelineQueueFinance($run,$identity,$recordId,$pid,$diagnostic,(int)$entry['id'],!empty($input['revisit']),is_array($input['history_finance_detail']??null)?$input['history_finance_detail']:[]);
   }else{
    q('INSERT INTO boghrat_timeline_patients(record_id,pid,items_hash,finance_hash) VALUES(?,?,?,?)
      ON DUPLICATE KEY UPDATE record_id=VALUES(record_id)',[$recordId,$pid,$itemsHash,$finance]);
@@ -742,6 +830,7 @@ function timelineSave(array $input,int $runId): array {
   if ($exception instanceof TimelineReview) {
    $result=['ok'=>false,'error'=>$exception->getMessage()];
    if($exception->diagnostic!==null)$result['diagnostic']=$exception->diagnostic;
+   if($exception->detail!==null)$result['detail']=$exception->detail;
    return $result;
   }
   if ($exception instanceof PDOException && in_array((int)($exception->errorInfo[1]??0),[1205,1213],true))

@@ -202,9 +202,42 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    response(['active'=>false]);
   }$c=importConfig();if($r['account_key']!==importAccount($c)){q("UPDATE import_runs SET status='blocked',message='تنظیمات حساب تغییر کرده است.' WHERE id=?",[$r['id']]);response(['active'=>false]);}$c['password']=$c['password_cipher']?importDecrypt($c['password_cipher']):null;unset($c['password_cipher']);
   require_once __DIR__.'/source_id_native.php';
-  response(['active'=>true,'run'=>$r,'connection'=>$c,'storage'=>$config['storage'],'source_id_mode'=>sourceIdMode((int)$r['id']),'parallel_tabs'=>importParallelTabs(),'five_tab_pilot'=>importParallelTabs()>1]);}
+  response(['active'=>true,'run'=>$r,'connection'=>$c,'storage'=>$config['storage'],'source_id_mode'=>sourceIdMode((int)$r['id']),'parallel_tabs'=>importParallelTabs()]);}
  if($op==='rebuild'){$recordId=(int)($in['record_id']??0);if(q('SELECT 1 FROM boghrat_timeline_patients WHERE record_id=?',[$recordId])->fetchColumn())response(['ok'=>false,'error'=>'native_record']);$record=$in['record']??[];$row=q('SELECT r.*,COALESCE(ir.created_by,0) actor FROM import_records r LEFT JOIN import_runs ir ON ir.id=r.run_id WHERE r.id=?',[$recordId])->fetch();if(!$row)response(['error'=>'missing']);$db->beginTransaction();persistStructuredRecord($recordId,$record);if($row['pid']&&function_exists('importApplyProfileArrayToPatient')){importApplyProfileArrayToPatient((int)$row['pid'],is_array($record['profile']??null)?$record['profile']:[],(int)$row['actor']);q("UPDATE inventory_movements SET pid=? WHERE source_record_id=? AND movement_type='historical_usage'",[(int)$row['pid'],$recordId]);importSyncOpeningLedger((int)$row['pid']);importSyncStructuredForms($recordId,(int)$row['pid']);}$db->commit();response(['ok'=>true,'pid'=>$row['pid']?(int)$row['pid']:null]);}
  $id=(int)($in['run_id']??0);$r=q('SELECT * FROM import_runs WHERE id=?',[$id])->fetch();if(!$r)response(['error'=>'missing']);
+ if($op==='parallel_retry'){
+  $allowed=['source_id_list_changed','list_changed_resume_review','channel_reconnect_exhausted',
+    'tab_reopen_exhausted','readiness_timeout','browser_transport_retry','reception_tab_closed',
+    'manual_browser_unavailable','reception_not_ready','memory_guard'];
+  $code=$in['code']??'';
+  if(!is_string($code)||!in_array($code,$allowed,true))response(['ok'=>false,'error'=>'retry_reason_invalid']);
+  $db->beginTransaction();
+  q('SELECT id FROM import_connections WHERE id=1 FOR UPDATE');
+  $current=q('SELECT * FROM import_runs WHERE id=? FOR UPDATE',[$id])->fetch();
+  // Never re-enable a manually paused or otherwise stopped run.
+  if(!$current||$current['status']!=='running'){$db->rollBack();response(['ok'=>true,'stop'=>true]);}
+  // Back off across process restarts using durable event history. Retain
+  // all admitted IDs and checkpoints; the next sweep verifies locations anew.
+  $recent=(int)q("SELECT COUNT(*) FROM import_events WHERE run_id=? AND code='parallel_auto_retry'
+    AND created_at>=DATE_SUB(NOW(),INTERVAL 10 MINUTE)",[$id])->fetchColumn();
+  $delay=min(300,10*(2**min(5,$recent)));
+  $message='بازیابی خودکار موتور پس از '.$delay.' ثانیه؛ اطلاعات ثبت‌شده محفوظ‌اند. علت: '.$code;
+  q("UPDATE import_runs SET not_before=DATE_ADD(NOW(),INTERVAL ? SECOND),message=? WHERE id=? AND status='running'",
+    [$delay,$message,$id]);
+  q("INSERT INTO import_events(run_id,code,page_no,row_no) VALUES(?,'parallel_auto_retry',?,?)",
+    [$id,$current['page_no'],$current['row_no']]);
+  $db->commit();response(['ok'=>true,'delay_seconds'=>$delay]);
+ }
+ if($op==='parallel_finish'){
+  $db->beginTransaction();
+  q('SELECT id FROM import_connections WHERE id=1 FOR UPDATE');
+  $reasons=['timeline_attachment_ownership_unconfirmed'=>'انتساب مدرک به نوبت نامشخص است','timeline_attachment_date_unconfirmed'=>'تاریخ مدرک قابل تأیید نیست','browser_record_recovery_exhausted'=>'بازیابی ارتباط در یک پرونده ناموفق بود','timeline_position_unconfirmed'=>'موقعیت مدرک قابل تأیید نیست','attachment_source_edits_unconfirmed'=>'تغییرات احتمالی فرم منبع؛ تب برای بررسی محفوظ است','source_edit_state_unconfirmed'=>'وضعیت فرم منبع قابل تأیید نیست','recovery_popup_requires_review'=>'پنجره منبع نیازمند بررسی دستی است','recovery_popup_ambiguous'=>'پنجره‌های منبع مبهم هستند','timeline_form_popup_ambiguous'=>'فرم باز منبع مبهم است','timeline_form_close_unconfirmed'=>'بستن فرم منبع قابل تأیید نیست','memory_guard'=>'کمبود حافظه سرور','page_limit_guard'=>'حد فنی صفحه‌بندی؛ نیازمند بررسی','runtime_error'=>'خطای فنی نیازمند بررسی','source_id_list_changed'=>'تغییر فهرست شناسه‌های منبع','channel_reconnect_exhausted'=>'بازیابی ارتباط مرورگر ناموفق','tab_reopen_exhausted'=>'بازگشایی تب ناموفق','readiness_timeout'=>'آماده‌سازی رابط کاربری ناموفق','source_id_review_pending'=>'پرونده‌های باقیمانده یا نیازمند بررسی'];
+  $code=(string)($in['code']??'');$reason=$reasons[$code]??'نیازمند بررسی';
+  q("UPDATE import_runs SET status='paused',message=? WHERE id=? AND status='running'",
+    [!empty($in['failed'])?'موتور موازی: '.$reason.'؛ پرونده‌های ثبت‌شده محفوظ‌اند.':'پیمایش موازی پایان یافت.',$id]);
+  if(isset($reasons[$code]))q('INSERT INTO import_events(run_id,code,page_no,row_no) VALUES(?,?,?,?)',[$id,$code,$r['page_no'],$r['row_no']]);
+  $db->commit();response(['ok'=>true]);
+ }
  if($op==='checkpoint_init'){
   importCheckpointSchema();
   $last=q('SELECT * FROM import_checkpoints WHERE run_id=? ORDER BY id DESC LIMIT 1',[$id])->fetch();
@@ -265,7 +298,13 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    $used=(int)q('SELECT COUNT(*) FROM boghrat_source_id_live_targets WHERE run_id=?',[$id])->fetchColumn();
    $max=(int)q('SELECT COALESCE(MAX(ordinal),0) FROM boghrat_source_id_targets WHERE run_id=?',[$id])->fetchColumn();
    $targets=[];
+   $excluded=$in['parallel_excluded']??[];
+   if(!is_array($excluded)||!array_is_list($excluded)||count($excluded)>5||array_filter($excluded,fn($v)=>!sourceIdValid($v))){
+    $db->rollBack();response(['ok'=>false,'error'=>'parallel_claim_unconfirmed']);
+   }
    foreach($ids as $row=>$sourceId){
+    // Another tab owns this ID: do not overwrite its durable location.
+    if(in_array($sourceId,$excluded,true))continue;
     $key=sourceIdKey($r['account_key'],$sourceId);
     $target=q('SELECT * FROM boghrat_source_id_targets WHERE run_id=? AND source_id=? FOR UPDATE',[$id,$sourceId])->fetch();
     $live=$target?q('SELECT 1 FROM boghrat_source_id_live_targets WHERE run_id=? AND ordinal=?',[$id,$target['ordinal']])->fetchColumn():false;
@@ -384,8 +423,8 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
       (isset($profile['mobile_secondary'])&&(!is_string($profile['mobile_secondary'])||
        MasihaOtp::mobile($profile['mobile_secondary'])!==$profile['mobile_secondary']||$profile['mobile_secondary']===$profile['mobile']))||
       !is_string($hash)||!preg_match('/^[a-f0-9]{64}$/D',$hash))throw new RuntimeException('source_id_profile');
-   q('UPDATE boghrat_source_id_targets SET row_hash=?,profile_hash=? WHERE run_id=? AND ordinal=?',
-     [$hash,mobileIdentityProfileHash($profile),$id,$ordinal]);
+   q('UPDATE boghrat_source_id_targets SET row_hash=?,profile_hash=?,verified_name=? WHERE run_id=? AND ordinal=?',
+     [$hash,mobileIdentityProfileHash($profile),mb_substr(trim($profile['name']),0,255),$id,$ordinal]);
    q('UPDATE import_runs SET page_no=?,row_no=? WHERE id=?',[$page,$row,$id]);
   }else{
    $code=$in['error_code']??'';
@@ -394,6 +433,24 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
       VALUES(?,?,?,?,'incomplete',?) ON DUPLICATE KEY UPDATE
       status=IF(status='complete',status,'incomplete'),error_code=IF(status='complete',error_code,VALUES(error_code))",
       [$id,$target['source_key'],$page,$row,$code]);
+   // Structured private diagnostics, no arbitrary browser text, clinical notes or contact data.
+   $raw=$in['detail']??[];$details=[];
+   if(is_array($raw)){
+    if(!array_is_list($raw))$raw=[$raw];
+    foreach(array_slice($raw,0,30) as $entry){
+     if(!is_array($entry))continue;$item=[];
+     foreach(['reason','section','stage','field','card_type'] as $f)if(is_string($entry[$f]??null)&&preg_match('/^[a-z0-9_]{1,100}$/D',$entry[$f]))$item[$f]=$entry[$f];
+     foreach(['card','block','code_count','attempt','transaction_count','card_count','candidate_count'] as $f)if(is_int($entry[$f]??null)&&$entry[$f]>=0&&$entry[$f]<=100000)$item[$f]=$entry[$f];
+     if($item){
+      if(!isset($item['stage']) && isset($item['section']))$item['stage']=$item['section'];
+      $details[]=$item;
+     }
+    }
+   }
+   $encoded=$details?json_encode($details,JSON_THROW_ON_ERROR):null;
+   q("UPDATE import_checkpoints SET error_detail=? WHERE run_id=? AND source_key=? AND status='incomplete'",[$encoded,$id,$target['source_key']]);
+   if(q("SELECT 1 FROM import_checkpoints WHERE run_id=? AND source_key=? AND status='incomplete'",[$id,$target['source_key']])->fetchColumn())
+    q('INSERT INTO import_events(run_id,code,page_no,row_no,target_ordinal,error_detail) VALUES(?,?,?,?,?,?)',[$id,substr($code,0,40),$page,$row,$ordinal,$encoded]);
    q('UPDATE import_runs SET page_no=?,row_no=? WHERE id=?',[$page,$row+1,$id]);
   }
   $db->commit();response(['ok'=>true]);
@@ -553,6 +610,17 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
  if($op==='finance_retry_locations'){
   response(['entries'=>q("SELECT page_no FROM import_finance_reviews WHERE account_key=? AND status='retry_requested'",
     [$r['account_key']])->fetchAll()]);
+ }
+ if($op==='legacy_name_state'){
+  $keys=$in['keys']??null;
+  if(!is_array($keys)||!array_is_list($keys)||!$keys||count($keys)>200)throw new RuntimeException('keys');
+  foreach($keys as $key)if(!is_string($key)||!preg_match('/^[a-f0-9]{64}$/D',$key))throw new RuntimeException('key');
+  $marks=implode(',',array_fill(0,count($keys),'?'));
+  $found=q("SELECT EXISTS(SELECT 1 FROM import_records WHERE account_key=? AND source_key IN ($marks))
+      OR EXISTS(SELECT 1 FROM import_checkpoints c JOIN import_runs r ON r.id=c.run_id
+                WHERE r.account_key=? AND c.source_key IN ($marks))",
+       [$r['account_key'],...$keys,$r['account_key'],...$keys])->fetchColumn();
+  response(['ok'=>true,'found'=>(bool)$found]);
  }
  if($op==='patient_states'){
   $keys=$in['keys']??[];

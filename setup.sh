@@ -62,10 +62,6 @@ esac
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 APP=/var/www/masiha-clinic
-[[ ! -e /etc/masiha-clinic/install.json && ! -e /etc/masiha-clinic/config.php ]] || {
-  echo 'Existing clinic installation detected; refusing fresh setup.'
-  exit 1
-}
 export DEBIAN_FRONTEND=noninteractive
 
 echo '[1/9] Installing OS packages...'
@@ -84,10 +80,6 @@ for dir in app public deploy importer; do
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
-if git -c safe.directory="$ROOT" -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
-  printf '{"commit":"%s"}\n' "$(git -c safe.directory="$ROOT" -C "$ROOT" rev-parse HEAD)" > "$APP/deploy/release.json"
-  chmod 644 "$APP/deploy/release.json"
-fi
 
 find "$APP/app" "$APP/public" -type d -exec chmod 755 {} +
 find "$APP/app" "$APP/public" -type f -exec chmod 644 {} +
@@ -109,7 +101,6 @@ log_errors=On
 INI
 
 echo '[5/9] Configuring Nginx...'
-install -m 644 "$ROOT/deploy/masiha-import-browser.conf" /etc/nginx/snippets/masiha-import-browser.conf
 sed   -e "s/__DOMAIN__/$TARGET/g"   -e "s/__COOKIE_SECURE__/$COOKIE_SECURE/g"   "$ROOT/deploy/nginx.conf" > /etc/nginx/sites-available/masiha-clinic
 ln -sfn /etc/nginx/sites-available/masiha-clinic /etc/nginx/sites-enabled/masiha-clinic
 rm -f /etc/nginx/sites-enabled/default
@@ -145,7 +136,7 @@ systemctl is-active masiha-importer.timer
 
 echo
 echo 'Boghrat outbound-network preflight:'
-if [[ ${MASIHA_SKIP_SOURCE_PREFLIGHT:-0} != 1 ]]; then bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true; fi
+bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true
 
 cat <<OUT
 
@@ -157,10 +148,6 @@ Initial admin credentials: /etc/masiha-clinic/install.json
 Private storage: /var/lib/masiha-clinic
 Importer service: masiha-importer.service
 Importer timer: masiha-importer.timer
-
-Manual login (after saving Boghrat account and exact clinic in /imports):
-  sudo systemctl start masiha-manual-browser.service
-  Open /imports over HTTPS and use the authenticated browser viewer.
 
 Test URL:
   http://$TARGET/

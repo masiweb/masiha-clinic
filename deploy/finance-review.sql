@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS import_finance_reviews (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ case_ref CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ account_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ source_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ run_id BIGINT UNSIGNED NOT NULL,
+ page_no INT UNSIGNED NOT NULL,
+ row_no INT UNSIGNED NOT NULL,
+ record_id BIGINT UNSIGNED NOT NULL,
+ pid BIGINT NOT NULL,
+ diagnostic VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ status ENUM('pending','retry_requested','resolved') NOT NULL DEFAULT 'pending',
+ first_seen_at DATETIME(6) NOT NULL,
+ last_failed_at DATETIME(6) NOT NULL,
+ retry_requested_at DATETIME(6) NULL,
+ retry_requested_by BIGINT UNSIGNED NULL,
+ resolved_at DATETIME(6) NULL,
+ UNIQUE KEY case_ref (case_ref),
+ UNIQUE KEY source_case (account_key,source_key),
+ KEY review_queue (account_key,status,page_no,row_no)
+) ENGINE=InnoDB;
