@@ -1,38 +1,30 @@
 name: Clinic CI
-
 on:
   push:
     branches: [main]
   pull_request:
-
 permissions:
   contents: read
-
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install runtime dependencies
+      - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y mariadb-server php-cli php-mysql php-intl php-mbstring php-curl php-gd
-          sudo systemctl start mariadb
-
-      - name: PHP syntax
+          sudo apt-get install -y --no-install-recommends mariadb-server nginx php8.3-cli php8.3-fpm php8.3-mysql php8.3-intl php8.3-mbstring php8.3-curl php8.3-gd python3-venv gcc openssl
+          python3 -m venv "$RUNNER_TEMP/masiha-venv"
+          "$RUNNER_TEMP/masiha-venv/bin/pip" install -r importer/requirements.txt
+          "$RUNNER_TEMP/masiha-venv/bin/playwright" install --with-deps chromium
+      - name: Source syntax
         run: |
           find app public deploy importer -type f -name '*.php' -print0 | xargs -0 -n1 php -l
-
-      - name: Python syntax
-        run: |
-          python3 -m py_compile importer/*.py tests/importer.py
-
-      - name: Shell syntax
-        run: |
-          find deploy -maxdepth 1 -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
-
-      - name: Isolated importer and clinic integration tests
-        run: |
-          sudo -E python3 tests/importer.py
+          python3 -m compileall -q deploy importer tests
+          find . -path './.git' -prune -o -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          find public importer -type f -name '*.js' -print0 | while IFS= read -r -d '' js; do
+            node --input-type=module --check < "$js"
+          done
+      - name: Complete synthetic importer regression
+        run: tests/run-isolated.sh "$RUNNER_TEMP/masiha-venv/bin/python" -u importer/run_staging_suite.py

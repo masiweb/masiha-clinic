@@ -69,3 +69,26 @@ sessions/
 .venv/
 venv/
 .pytest_cache/
+
+# Local browser state, private runtime artifacts, and traces
+browser-profile*/
+chrome-user-data*/
+auth-state.json
+playwright-state.json
+**/private/
+**/backups/
+**/exports/
+**/uploads/
+**/runtime/
+*.sql.bz2
+*.sql.xz
+*.sql.backup
+*.sql.dump
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.har
+*.trace
+*.age
+*.jks
+*.keystore

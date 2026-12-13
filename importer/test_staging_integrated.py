@@ -24,7 +24,7 @@ class StagingIntegrated(unittest.TestCase):
           (91,'fixture-admin','Synthetic Admin','none','admin',1),
           (92,'fixture-disabled','Synthetic Disabled','none','admin',0)""")
         staging_auth.verify_auth(f.root/"authorization", f.root/"config.php",
-                                 integration.ROOT/"deployment/import-browser/nginx.conf")
+                                 integration.ROOT/"deploy/masiha-import-browser.conf")
 
     def test_parallel_admission_preserves_contaminated_checkpoint(self):
         f = self.fixture

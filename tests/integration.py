@@ -1,11 +1,16 @@
-"""Disposable records only; run as root on staging/test deployment."""
-import requests,urllib3,json,pathlib,re,subprocess,uuid,sys,os
-base=sys.argv[1] if len(sys.argv)>1 else 'https://127.0.0.1:8091'
-if base.startswith('https://127.0.0.1:'):verify=False;urllib3.disable_warnings()
-else:verify=True
-c=json.loads(pathlib.Path(os.environ.get('MASIHA_TEST_CREDENTIALS','/etc/masiha-clinic/install.json')).read_text());s=requests.Session();s.verify=verify
+"""Clinic workflow checks against the disposable HTTP harness."""
+import requests, json, pathlib, re, subprocess, uuid, os
+from private_sql import socket_flags
+
+base=os.environ["MASIHA_TEST_HTTP"]
+verify=os.environ["MASIHA_TEST_CA"]
+flags=socket_flags()
+session_flags=["php","-d",f"session.save_path={os.environ['MASIHA_TEST_SESSIONS']}","-r"]
+c=json.loads(pathlib.Path(os.environ["MASIHA_TEST_CREDENTIALS"]).read_text())
+s=requests.Session()
+s.verify=verify
 marker='QA_'+uuid.uuid4().hex[:10];pid=None;eid=None;uid=None;slot=None;test_session=None
-sql=lambda x:subprocess.check_output(['mariadb','-N','masiha_clinic','-e',x],text=True).strip()
+sql=lambda x:subprocess.check_output(['mariadb',*flags,'-N','synthetic','-e',x],text=True).strip()
 def get(path):
  r=s.get(base+path,timeout=20);r.raise_for_status();assert '</html>' in r.text,(path,r.text[-300:]);return r
 
@@ -14,13 +19,31 @@ def post(path,data):
  if data['action']=='payment':data['payment_nonce']=re.search(r'name="payment_nonce" value="([^"]+)"',h)[1]
  r=s.post(base+path,data=data,timeout=20);r.raise_for_status();return r
 try:
- r=post('/login',dict(action='login',username=c['admin_user'],password=c['admin_password']));assert 'workspace' in r.text;print('PASS staff login')
+ login=get('/login')
+ original_session=s.cookies['masiha_session']
+ cookie=login.headers['Set-Cookie'].lower()
+ assert all(flag in cookie for flag in ('secure','httponly','samesite=lax'))
+ r=post('/login',dict(action='login',username=c['admin_user'],password=c['admin_password']))
+ assert 'workspace' in r.text and s.cookies['masiha_session'] != original_session
+ print('PASS staff login, secure session cookie and session ID rotation')
  for path in ['/','/patients','/patients/new','/episodes','/episodes/new','/appointments','/appointment/new','/finance','/reports','/settings','/staff','/resources']:
   h=get(path).text;assert 'OpenEMR' not in h;assert 'lang="fa" dir="rtl"' in h;assert 'نمایش صفحه با خطا' not in h,path
  print('PASS all 12 independent admin screens render in Persian RTL')
- h=get('/appointments?date=2026-03-21').text;assert 'فروردین' in h and '۱۴۰۵' in h;print('PASS Jalali New Year calendar')
+ h=get('/appointments?date=2026-03-21').text
+ assert 'id="reception-agenda-date" value="2026-03-21"' in h
+ agenda=s.get(base+'/api/reception/agenda',params={'date':'2026-03-21'},timeout=20)
+ agenda.raise_for_status()
+ assert agenda.json()['days'][0]['shamsi']=='۱۴۰۵/۰۱/۰۱'
+ named=subprocess.check_output(['php','-r','require "app/Jalali.php"; echo MasihaJalali::format("2026-03-21","d MMMM yyyy");'],text=True)
+ assert 'فروردین' in named and '۱۴۰۵' in named
+ print('PASS Jalali New Year calendar')
  r=post('/patients/new',dict(action='patient',pid=0,fname=marker,lname='آزمون',phone_cell='',national_id='',DOB='1990-03-21',sex='female',email='',address='',emergency_name='',emergency_phone='',notes='',allow_portal='on'))
  assert '/patient?id=' in r.url,r.text[-500:];pid=int(re.search(r'id=(\d+)',r.url)[1]);assert sql(f'SELECT DOB FROM patients WHERE pid={pid}')=='1990-03-21';print('PASS patient creation with optional email and Gregorian DOB')
+ edit=post('/patients/edit?id='+str(pid),dict(action='patient',pid=pid,fname=marker,lname='به‌روزشده',
+           DOB='1990-03-21',allow_portal='on'))
+ assert '/patient?id=' in edit.url
+ assert sql(f"SELECT COUNT(*) FROM patients WHERE pid={pid} AND lname='به‌روزشده'")=='1'
+ print('PASS patient editing preserves patient ID and Persian spacing')
  r=post('/episodes/new',dict(action='episode',pid=pid,diagnosis=marker,body_region='زانو',referral='',assessment='آزمون',goals='',precautions='',exercises='',planned_sessions=3,fee_toman=100000))
  assert '/episode?id=' in r.url;e=int(re.search(r'id=(\d+)',r.url)[1]);eid=e
  tid=int(sql("SELECT id FROM staff WHERE username='"+c['admin_user']+"'"))
@@ -35,15 +58,17 @@ try:
  r=s.post(base+'/patients/new',data={'action':'patient','csrf':'invalid'},timeout=20);assert r.status_code==403;print('PASS CSRF rejection')
  # Upload is stored outside webroot and checked by ownership.
  h=get('/patient?id='+str(pid)).text;token=re.search(r'name="csrf" value="([^"]+)"',h)[1]
- r=s.post(base+'/patient?id='+str(pid),data={'action':'document','csrf':token,'pid':pid,'title':marker},files={'file':('note.pdf',b'%PDF-1.4\nQA test\n%%EOF','application/pdf')},timeout=20)
+ payload=b'%PDF-1.4\nQA test\n%%EOF'
+ r=s.post(base+'/patient?id='+str(pid),data={'action':'document','csrf':token,'pid':pid,'title':marker},files={'file':('note.pdf',payload,'application/pdf')},timeout=20)
+ r.raise_for_status()
  assert sql(f'SELECT COUNT(*) FROM physio_patient_documents WHERE pid={pid}')=='1'
- doc=int(sql(f'SELECT id FROM physio_patient_documents WHERE pid={pid}'));anon=requests.get(base+'/document?id='+str(doc),verify=verify,timeout=20);assert anon.status_code==403;print('PASS document upload and anonymous download rejection')
+ doc=int(sql(f'SELECT id FROM physio_patient_documents WHERE pid={pid}'));anon=requests.get(base+'/document?id='+str(doc),verify=verify,timeout=20);assert anon.status_code==403;assert s.get(base+'/document?id='+str(doc),timeout=20).content==payload;print('PASS document upload, byte integrity and anonymous download rejection')
  # Finance role cannot read clinical records or settings.
  post('/staff',dict(action='staff',id=0,name=marker,username=marker,password=uuid.uuid4().hex,role='finance',active='on'));uid=int(sql(f"SELECT id FROM staff WHERE username='{marker}'"));passwd=uuid.uuid4().hex
  # Set a generated test password via the existing admin form.
  post('/staff?id='+str(uid),dict(action='staff',id=uid,name=marker,username=marker,password=passwd,role='finance',active='on'))
  staffsession=s;s=requests.Session();s.verify=verify;post('/login',dict(action='login',username=marker,password=passwd))
- assert s.get(base+'/patients',timeout=20).status_code==403;assert s.get(base+'/settings',timeout=20).status_code==403;get('/finance');s=staffsession;print('PASS finance role restrictions')
+ assert s.get(base+'/patients',timeout=20).status_code==403;assert s.get(base+'/settings',timeout=20).status_code==403;assert s.get(base+'/document?id='+str(doc),timeout=20).status_code==403;get('/finance');s=staffsession;print('PASS finance role restrictions')
  for path in ['/app/bootstrap.php','/deploy/seed.php','/.git/config','/sites/default/sqlconf.php']:
   r=requests.get(base+path,verify=verify,timeout=20);assert r.status_code in (403,404) or '/login' in r.url
  print('PASS private paths')
@@ -53,8 +78,8 @@ try:
  # Test-only patient session, created as a fixture outside all production request paths.
  test_session='test'+uuid.uuid4().hex
  php="session_name('masiha_session');session_id('"+test_session+"');session_start();$_SESSION=['pid'=>"+str(pid)+",'csrf'=>bin2hex(random_bytes(32)),'last_seen'=>time()];session_write_close();"
- subprocess.run(['runuser','-u','www-data','--','php','-r',php],check=True)
- staffsession=s;s=requests.Session();s.verify=verify;s.cookies.set('masiha_session',test_session)
+ subprocess.run([*session_flags,php],check=True)
+ staffsession=s;s=requests.Session();s.verify=verify;s.cookies.set('masiha_session',test_session,secure=True)
  h=get('/patient/booking').text;assert f'value="{slot}"' in h
  post('/patient/booking',dict(action='book',slot_id=slot,episode_id=eid));assert sql(f'SELECT COUNT(*) FROM physio_sessions WHERE episode_id={eid}')=='2'
  r=post('/patient/booking',dict(action='book',slot_id=slot,episode_id=eid));assert 'دیگر آزاد نیست' in r.text;assert sql(f'SELECT COUNT(*) FROM physio_sessions WHERE episode_id={eid}')=='2'
@@ -64,17 +89,6 @@ try:
  print('PASS published patient booking, double-book rejection, cancellation and admin isolation')
 
 finally:
+ # The enclosing harness destroys the private datadir and document store.
  if test_session:
-  subprocess.run(['runuser','-u','www-data','--','php','-r',"session_name('masiha_session');session_id('"+test_session+"');session_start();session_destroy();"],check=True)
- if slot:sql(f'DELETE FROM physio_slots WHERE id={slot}')
- sql(f"DELETE FROM resources WHERE name='{marker}'")
- if pid:
-  names=sql(f'SELECT storage_name FROM physio_patient_documents WHERE pid={pid}').splitlines()
-  for name in names:
-   f=pathlib.Path('/var/lib/masiha-clinic/documents')/name
-   if f.is_file():f.unlink()
-  sql(f'DELETE FROM physio_patient_documents WHERE pid={pid}')
- if eid:sql(f'DELETE FROM physio_payments WHERE episode_id={eid};DELETE FROM physio_sessions WHERE episode_id={eid};DELETE FROM physio_episodes WHERE id={eid}')
- if pid:sql(f"DELETE FROM patients WHERE pid={pid} AND fname='{marker}'")
- if uid:sql(f"DELETE FROM staff WHERE id={uid} AND username='{marker}'")
- print('Synthetic records removed')
+  subprocess.run([*session_flags,"session_name('masiha_session');session_id('"+test_session+"');session_start();session_destroy();"],check=True)

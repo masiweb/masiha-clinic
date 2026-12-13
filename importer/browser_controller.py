@@ -116,6 +116,9 @@ def connect(socket_path):
         if initialized is None:
             raise Stop("browser_transport_retry", "error")
         browser_impl = from_channel(initialized._initializer["preLaunchedBrowser"])
+        # Match Playwright's remote connection setup so context close events
+        # can release their Chromium selector registrations.
+        browser_impl._connect_to_browser_type(initialized.chromium)
         yield Browser(browser_impl)
     finally:
         if hasattr(transport, "_output"):

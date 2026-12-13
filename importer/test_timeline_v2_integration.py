@@ -19,7 +19,7 @@ from parser import row_identity
 from test_worker_media_ui import PIXEL
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE = Path(os.environ.get("MASIHA_NATIVE_SOURCE", "/var/www/masiha-clinic"))
+NATIVE = Path(os.environ.get("MASIHA_NATIVE_SOURCE", str(ROOT)))
 SOURCE = "https://app.boghrat.com/clinic/secretary/reception/"
 ACCOUNT = "a" * 64
 PDF = b"%PDF-1.4\n% synthetic original fixture\n%%EOF\n"
@@ -125,19 +125,19 @@ class TimelineIntegration(unittest.TestCase):
         cls.sql("CREATE DATABASE fixture CHARACTER SET utf8mb4", database=False)
         for name in SQL:
             cls.sql((NATIVE / "deploy" / f"{name}.sql").read_text())
-        cls.sql((ROOT / "deployment/checkpoints.sql").read_text())
+        cls.sql((ROOT / "deploy/checkpoints.sql").read_text())
         defaults = cls.root / "client.cnf"
         defaults.write_text(f"[client]\nuser=root\nsocket={cls.socket}\n")
         defaults.chmod(0o600)
         cls.defaults = defaults
-        schema = ROOT / "deployment/timeline-v2-schema.py"
+        schema = ROOT / "deploy/timeline-v2-schema.py"
         subprocess.run(["python3", str(schema), str(defaults), "fixture", "--before"], check=True)
-        migration = (ROOT / "deployment/timeline-v2.sql").read_text()
+        migration = (ROOT / "deploy/timeline-v2.sql").read_text()
         cls.sql(migration)
         cls.sql(migration)
         subprocess.run(["python3", str(schema), str(defaults), "fixture", "--after"], check=True)
         subprocess.run(["python3", str(schema), str(defaults), "fixture", "--appointment-upgrade"], check=True)
-        cls.sql((ROOT / "deployment/appointment-patient-scope.sql").read_text())
+        cls.sql((ROOT / "deploy/appointment-patient-scope.sql").read_text())
         subprocess.run(["python3", str(schema), str(defaults), "fixture", "--patient-scope"], check=True)
         column = "SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='physio_sessions' AND COLUMN_NAME='ends_at'"
         assert cls.sql(column) == "NO"
@@ -150,11 +150,11 @@ class TimelineIntegration(unittest.TestCase):
         assets = cls.root / "public/assets"
         assets.mkdir(parents=True)
         shutil.copyfile(NATIVE / "public/assets/booking.js", assets / "booking.js")
-        cls.sql((ROOT / "deployment/timeline-v2-optional-duration.sql").read_text())
-        cls.sql((ROOT / "deployment/identity-review.sql").read_text())
+        cls.sql((ROOT / "deploy/timeline-v2-optional-duration.sql").read_text())
+        cls.sql((ROOT / "deploy/identity-review.sql").read_text())
         for name in ("import.php", "import-identity-review.php"):
             shutil.copyfile(NATIVE / "app" / name, app / name)
-        cls.sql((ROOT / "deployment/incremental-identity.sql").read_text())
+        cls.sql((ROOT / "deploy/incremental-identity.sql").read_text())
         cls.legacy_row = ("Legacy Mobile Fixture", "", "", "09100000061")
         legacy_account = "6" * 64
         legacy_key = row_identity(("", *cls.legacy_row))[0]
@@ -171,7 +171,7 @@ class TimelineIntegration(unittest.TestCase):
             cls.verify_finance_installer(Path(release))
         else:
             for name in ("mobile-identity.sql", "finance-review.sql"):
-                cls.sql((ROOT / "deployment" / name).read_text())
+                cls.sql((ROOT / "deploy" / name).read_text())
             for name in ("import.php", "import-identity-review.php", "import-finance-review.php"):
                 shutil.copyfile(ROOT / "app" / name, app / name)
             for name in ("bridge.php", "worker.py", "parser.py", "timeline_native.php",
@@ -181,10 +181,10 @@ class TimelineIntegration(unittest.TestCase):
         if hotfix:
             cls.verify_mobile_hotfix_installer(Path(hotfix))
         else:
-            cls.sql((ROOT / "deployment/mobile-parser-hotfix.sql").read_text())
-        cls.sql((ROOT / "work/dual-mobile-service/schema.sql").read_text())
+            cls.sql((ROOT / "deploy/mobile-parser-hotfix.sql").read_text())
+        cls.sql((ROOT / "deploy/dual-mobile-service.sql").read_text())
         cls.sql((NATIVE / "deploy/appointment-source-status.sql").read_text())
-        cls.sql((ROOT / "deployment/attachment-occurrences.sql").read_text())
+        cls.sql((ROOT / "deploy/attachment-occurrences.sql").read_text())
         cls.sql((ROOT / "importer/source_id_schema.sql").read_text())
         cls.sql((ROOT / "importer/source_id_live_schema.sql").read_text())
         cls.sql((NATIVE / "deploy/import-error-diagnostics.sql").read_text())
@@ -227,11 +227,11 @@ class TimelineIntegration(unittest.TestCase):
         import shlex
         import tarfile
 
-        directory = ROOT / "deployment/out"
+        directory = ROOT / "deploy/out"
         archive = directory / "boghrat-importer-2026-12-04-mobile-finance-review-inline-discount-v1.tar.gz"
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         assert digest == "5db10dc9318b80c65dcfbc21b097566b80eefcf83965cf9ef3e6feb297e91ae5"
-        paths = {line.split()[1] for line in (hotfix / "deployment/combined-v1.sha256").read_text().splitlines()}
+        paths = {line.split()[1] for line in (hotfix / "deploy/combined-v1.sha256").read_text().splitlines()}
         with tarfile.open(archive) as combined:
             top = combined.getmembers()[0].name
             for path in paths - {"importer/media.py", "importer/login_mode.py"}:
@@ -253,7 +253,7 @@ esac
             command.write_text("#!/bin/sh\n" + body)
             command.chmod(0o700)
         env = dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}")
-        installer = hotfix / "deployment/install-mobile-parser-hotfix.sh"
+        installer = hotfix / "deploy/install-mobile-parser-hotfix.sh"
 
         def run(mode, rejection=None):
             result = subprocess.run(["bash", str(installer), mode, str(cls.root), "fixture"],
@@ -343,7 +343,7 @@ esac
             command.write_text("#!/bin/sh\n" + body + "\n")
             command.chmod(0o700)
         env = dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}")
-        install = ["bash", str(release / "deployment/install-mobile-finance-review.sh")]
+        install = ["bash", str(release / "deploy/install-mobile-finance-review.sh")]
         target = [str(cls.root), "fixture"]
         cls.sql("""
             INSERT INTO import_runs(id,account_key,status,page_no,row_no,hourly_limit,total_limit,
@@ -645,7 +645,7 @@ esac
            (account_key,source_key,revision,locations,member_count,member_keys,evidence)
            VALUES('{account}','{keys[0]}','{singleton}','[[1,0]]',1,'["{keys[0]}"]','[]'),
                  ('{account}','{keys[1]}','{pair}','[[1,1],[2,0]]',2,'["{keys[1]}","{keys[2]}"]','[]')""")
-        self.sql((ROOT / "deployment/mobile-parser-hotfix.sql").read_text())
+        self.sql((ROOT / "deploy/mobile-parser-hotfix.sql").read_text())
         self.assertEqual(self.sql(f"SELECT COUNT(*) FROM import_identity_reviews WHERE account_key='{account}' "
                                   "AND parser_artifact_at IS NOT NULL AND parser_superseded_at IS NULL"), "2")
         before = self.sql(f"SELECT * FROM import_quota WHERE account_key='{account}'")

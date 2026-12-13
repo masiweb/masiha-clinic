@@ -3,54 +3,147 @@ const screen = panel.querySelector('.import-browser-screen');
 const status = panel.querySelector('[role="status"]');
 const toggle = panel.querySelector('[data-connect]');
 const fullscreen = panel.querySelector('[data-fullscreen]');
-let client = null;
-let connectionTimeout;
+const form = panel.querySelector('[data-vnc-credentials]');
+const fields = {
+    username: form.querySelector('[data-vnc-username]'),
+    password: form.querySelector('[data-vnc-password]'),
+};
+const sample = document.createElement('canvas');
+sample.width = 64;
+sample.height = 36;
+const pixels = sample.getContext('2d', { willReadFrequently: true });
+let session = null;
 
-function draw(message, connected = false) {
+function draw(message, ready = false) {
     status.textContent = message;
-    toggle.textContent = client ? 'قطع اتصال' : 'اتصال به مرورگر';
-    fullscreen.disabled = !connected;
+    toggle.textContent = session ? 'قطع اتصال' : 'اتصال به مرورگر';
+    fullscreen.disabled = !ready;
 }
 
+function clearCredentials() {
+    form.reset();
+    form.hidden = true;
+    for (const field of Object.values(fields)) {
+        field.disabled = true;
+        field.closest('label').hidden = true;
+    }
+}
+
+function finish(current, message, disconnect = true) {
+    if (session !== current) return;
+    session = null;
+    clearTimeout(current.deadline);
+    clearInterval(current.frameTimer);
+    clearCredentials();
+    screen.hidden = true;
+    screen.replaceChildren();
+    toggle.disabled = false;
+    draw(message);
+    if (disconnect) current.client?.disconnect();
+}
+
+function startDeadline(current, delay, message) {
+    clearTimeout(current.deadline);
+    current.deadline = setTimeout(() => finish(current, message), delay);
+}
+
+function hasVisibleFrame() {
+    const canvas = screen.querySelector('canvas');
+    if (!pixels || !canvas?.width || !canvas.height) return false;
+    try {
+        pixels.clearRect(0, 0, sample.width, sample.height);
+        pixels.drawImage(canvas, 0, 0, sample.width, sample.height);
+        const { data } = pixels.getImageData(0, 0, sample.width, sample.height);
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] && (data[i] || data[i + 1] || data[i + 2])) return true;
+        }
+    } catch {
+        return false;
+    }
+    return false;
+}
+
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    const current = session;
+    if (!current?.client || form.hidden) return;
+    const values = Object.fromEntries(current.requested.map(type => [type, fields[type].value]));
+    current.requested = [];
+    clearCredentials();
+    draw('در حال تأیید اعتبارنامه…');
+    startDeadline(current, 15000, 'تأیید اعتبارنامه در مهلت مقرر انجام نشد.');
+    try {
+        current.client.sendCredentials(values);
+    } catch {
+        finish(current, 'تأیید اعتبارنامهٔ VNC انجام نشد.');
+    }
+});
+form.querySelector('[data-vnc-cancel]').addEventListener('click', () => {
+    if (session) finish(session, 'ورود به VNC لغو شد.');
+    toggle.focus();
+});
+
 toggle.addEventListener('click', async () => {
-    if (client) {
-        toggle.disabled = true;
-        draw('در حال قطع اتصال…');
-        client.disconnect();
+    if (session) {
+        finish(session, 'قطع شده');
         return;
     }
-    toggle.disabled = true;
-    screen.hidden = false;
+
+    const current = {};
+    session = current;
+    startDeadline(current, 15000, 'اتصال در مهلت مقرر برقرار نشد.');
     draw('در حال اتصال…');
     try {
         const { default: RFB } = await import('/imports/browser/core/rfb.js');
+        if (session !== current) return;
         const socket = new URL('/imports/browser/socket', location.href);
         socket.protocol = 'wss:';
-        client = new RFB(screen, socket.href, { shared: true });
+        screen.hidden = false;
+        const client = new RFB(screen, socket.href, { shared: true });
+        current.client = client;
         client.scaleViewport = true;
+        client.addEventListener('credentialsrequired', ({ detail }) => {
+            if (session !== current) return;
+            const types = detail?.types;
+            if (!Array.isArray(types) || !types.length ||
+                types.some(type => type !== 'username' && type !== 'password')) {
+                finish(current, 'روش احراز هویت VNC پشتیبانی نمی‌شود.');
+                return;
+            }
+            clearCredentials();
+            current.requested = types;
+            for (const type of types) {
+                fields[type].disabled = false;
+                fields[type].closest('label').hidden = false;
+            }
+            form.hidden = false;
+            draw('اعتبارنامهٔ VNC را وارد کنید.');
+            fields[types[0]].focus();
+            startDeadline(current, 60000, 'مهلت ورود اعتبارنامهٔ VNC پایان یافت.');
+        });
+        client.addEventListener('securityfailure', () => {
+            finish(current, 'احراز هویت VNC ناموفق بود.');
+        });
         client.addEventListener('connect', () => {
-            clearTimeout(connectionTimeout);
-            draw('متصل', true);
+            if (session !== current) return;
+            clearTimeout(current.deadline);
+            clearCredentials();
+            draw('اتصال برقرار شد؛ در انتظار تصویر…');
+            let visible = null;
+            const firstFrameDeadline = performance.now() + 2500;
+            current.frameTimer = setInterval(() => {
+                const painted = hasVisibleFrame();
+                if (painted === visible || (!painted && performance.now() < firstFrameDeadline)) return;
+                visible = painted;
+                draw(painted ? 'تصویر مرورگر آماده است' : 'اتصال برقرار است؛ تصویر خالی یا نامشخص است.', painted);
+            }, 500);
         });
-        let timedOut = false;
-        connectionTimeout = setTimeout(() => {
-            timedOut = true;
-            client.disconnect();
-        }, 15000);
         client.addEventListener('disconnect', ({ detail }) => {
-            clearTimeout(connectionTimeout);
-            client = null;
-            screen.hidden = true;
-            toggle.disabled = false;
-            draw(detail.clean && !timedOut ? 'قطع شده' : 'اتصال برقرار نشد یا قطع شد. نشست مدیریت و سرویس مرورگر را بررسی کنید.');
+            finish(current, detail.clean ? 'قطع شده' :
+                'اتصال برقرار نشد یا قطع شد. نشست مدیریت و سرویس مرورگر را بررسی کنید.', false);
         });
-        draw('در حال اتصال…');
     } catch {
-        client = null;
-        screen.hidden = true;
-        draw('بارگیری مرورگر راه دور ممکن نشد.');
-    } finally {
-        toggle.disabled = false;
+        finish(current, 'بارگیری مرورگر راه دور ممکن نشد.');
     }
 });
 
@@ -65,6 +158,8 @@ fullscreen.addEventListener('click', async () => {
         status.textContent = 'نمایش تمام‌صفحه در دسترس نیست.';
     }
 });
-window.addEventListener('pagehide', () => client?.disconnect());
+window.addEventListener('pagehide', () => {
+    if (session) finish(session, 'قطع شده');
+});
 
-if(panel.dataset.autoconnect==='1')toggle.click();
+if (panel.dataset.autoconnect === '1') toggle.click();

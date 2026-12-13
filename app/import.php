@@ -220,6 +220,15 @@ function importsView():void{if(isset($_GET['live']))importDashboardLive();import
  EXISTS(SELECT 1 FROM import_checkpoints k JOIN import_runs rr ON rr.id=k.run_id WHERE k.source_key=ir.source_key AND rr.account_key=ir.account_key AND k.run_id=(SELECT MAX(id) FROM import_runs WHERE account_key=ir.account_key) AND k.status IN (\'pending\',\'incomplete\') AND k.error_code=\'form_reader_reaudit\') AS audit_pending
  FROM import_records ir '.$where.' ORDER BY id DESC LIMIT 30 OFFSET '.(($page-1)*30),$args)->fetchAll();echo '<div class="table-scroll"><table><thead><tr><th>مراجعه</th><th>وضعیت</th><th>پرونده مسیحا</th><th></th></tr></thead><tbody>';foreach($rows as $x)echo '<tr><td>'.e($x['display_name']).'</td><td>'.(!empty($x['finance_pending'])?'دریافت اطلاعات؛ مغایرت مالی نیازمند بررسی':(!empty($x['audit_pending'])?'در صف بازبینی فرم‌ها':(!empty($x['native_verified'])?'انتقال ساختاریافته تأیید شده':($x['completeness']==='tabs_saved'?'دو تب دریافت شد؛ بررسی منبع لازم است':'دریافت ناقص / نیازمند بررسی')))).'</td><td>'.($x['pid']?fa($x['pid']):'هنوز متصل نشده').'</td><td><a class="text-link" href="?record='.$x['id'].'">بررسی اطلاعات</a></td></tr>';echo '</tbody></table></div><div class="pagination">';if($page>1)echo '<a href="?p='.($page-1).'&q='.urlencode($search).'">قبلی</a>';if(count($rows)===30)echo '<a href="?p='.($page+1).'&q='.urlencode($search).'">بعدی</a>';echo '</div></section>';endLayout();}
 
+function importBrowserCredentials():void{?>
+<form data-vnc-credentials autocomplete="off" hidden>
+ <label hidden>نام کاربری VNC <input type="text" data-vnc-username autocomplete="off" required disabled></label>
+ <label hidden>رمز VNC <input type="password" data-vnc-password autocomplete="off" required disabled></label>
+ <button type="submit" class="button secondary">تأیید</button>
+ <button type="button" class="button secondary" data-vnc-cancel>لغو</button>
+</form>
+<?php }
+
 function importBrowserPanel():void{?>
 <link rel="stylesheet" href="/assets/import-browser.css">
 <section class="panel form-panel" id="import-browser">
@@ -228,13 +237,14 @@ function importBrowserPanel():void{?>
  <button type="button" class="button secondary" data-connect>اتصال به مرورگر</button>
  <button type="button" class="button secondary" data-fullscreen disabled>تمام‌صفحه</button>
  <p role="status">قطع شده</p>
+ <?php importBrowserCredentials(); ?>
  <div class="import-browser-screen" hidden></div>
 </section>
-<script type="module" src="/assets/import-browser.js"></script>
+<script type="module" src="/assets/import-browser.js?v=3"></script>
 <?php }
 
 function importBrowserStandalone():void{
  importNeed();
  header('Cache-Control: private, no-store');
- ?><!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>مرورگر بقراط</title><link rel="stylesheet" href="/assets/app.css?v=2"><link rel="stylesheet" href="/assets/import-browser.css?v=2"></head><body class="import-browser-page"><main><section id="import-browser" data-autoconnect="1"><div class="import-browser-toolbar"><h1>مرورگر بقراط</h1><button type="button" class="button secondary" data-connect>اتصال مجدد</button><button type="button" class="button secondary" data-fullscreen disabled>تمام‌صفحه</button><span role="status">در حال اتصال…</span></div><div class="import-browser-screen" hidden></div></section></main><script type="module" src="/assets/import-browser.js?v=2"></script></body></html><?php
+ ?><!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>مرورگر بقراط</title><link rel="stylesheet" href="/assets/app.css?v=2"><link rel="stylesheet" href="/assets/import-browser.css?v=2"></head><body class="import-browser-page"><main><section id="import-browser" data-autoconnect="1"><div class="import-browser-toolbar"><h1>مرورگر بقراط</h1><button type="button" class="button secondary" data-connect>اتصال مجدد</button><button type="button" class="button secondary" data-fullscreen disabled>تمام‌صفحه</button><span role="status">در حال اتصال…</span></div><?php importBrowserCredentials(); ?><div class="import-browser-screen" hidden></div></section></main><script type="module" src="/assets/import-browser.js?v=3"></script></body></html><?php
 }

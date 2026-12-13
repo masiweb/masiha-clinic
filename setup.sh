@@ -80,6 +80,10 @@ for dir in app public deploy importer; do
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
+release_commit=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+if [[ $release_commit =~ ^[0-9a-f]{40}$ ]]; then
+  printf '{"commit":"%s"}\n' "$release_commit" > "$APP/deploy/release.json"
+fi
 
 find "$APP/app" "$APP/public" -type d -exec chmod 755 {} +
 find "$APP/app" "$APP/public" -type f -exec chmod 644 {} +
@@ -136,7 +140,9 @@ systemctl is-active masiha-importer.timer
 
 echo
 echo 'Boghrat outbound-network preflight:'
-bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true
+if [[ ${MASIHA_SKIP_SOURCE_PREFLIGHT:-0} != 1 ]]; then
+  bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true
+fi
 
 cat <<OUT
 
