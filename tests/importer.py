@@ -1,26 +1,36 @@
 """Isolated SQL/crypto/quota/import tests. Does not start browsers or contact Boghrat."""
 import os,sys,pathlib,subprocess,json,tempfile,secrets,shutil
+from private_sql import socket_flags
 root=pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(root/'importer'))
 from parser import record_from_dom,allowed_link,extract_history_summary
 suffix=secrets.token_hex(4);db='masiha_import_test_'+suffix
-sql=lambda s:subprocess.check_output(['mariadb','-N','-e',s],text=True).strip()
+flags=socket_flags()
+sql=lambda s:subprocess.check_output(['mariadb',*flags,'-N','-e',s],text=True).strip()
 work=pathlib.Path(tempfile.mkdtemp(prefix='masiha-import-test-'));cfg=work/'config.php';env=os.environ.copy();env['MASIHA_CONFIG']=str(cfg)
-config={'dsn':'mysql:host=localhost;dbname='+db+';charset=utf8mb4','user':'root','password':'','secret':secrets.token_hex(32),'storage':str(work)}
+config={'dsn':'mysql:unix_socket='+os.environ['MASIHA_TEST_SOCKET']+';dbname='+db+';charset=utf8mb4','user':'root','password':'','secret':secrets.token_hex(32),'storage':str(work)}
 phpconfig=subprocess.check_output(['php','-r','$c=json_decode(stream_get_contents(STDIN),true);echo "<?php return ".var_export($c,true).";";'],input=json.dumps(config),text=True)
 cfg.write_text(phpconfig);cfg.chmod(0o600)
 def bridge(op,**args):
  p=subprocess.run(['php',str(root/'importer/bridge.php')],input=json.dumps({'op':op,**args}),text=True,env=env,capture_output=True)
  assert p.returncode==0,p.stderr
  return json.loads(p.stdout)
+def archive(run_id, record, **cursor):
+ checkpoint=bridge('checkpoint_begin',run_id=run_id,source_key=record['source_key'],
+                   page=record['page'],row=record['row'])
+ assert checkpoint['ok'],checkpoint
+ return bridge('save',run_id=run_id,record=record,**cursor)
 def php(code):return subprocess.check_output(['php','-r',"require '"+str(root/'app/bootstrap.php')+"';require '"+str(root/'app/import.php')+"';"+code],env=env,text=True)
 try:
  sql('CREATE DATABASE '+db+' CHARACTER SET utf8mb4')
- for f in ['schema.sql','therapy.sql','admin-v2.sql','import.sql']:
-  subprocess.run(['mariadb',db],input=(root/'deploy'/f).read_text(),text=True,check=True)
+ sys.path.insert(0,str(root/'deploy'))
+ from schema_plan import apply_empty
+ apply_empty(['mariadb',*flags],db,lambda d,q:sql(f'USE {d};'+q),subprocess.run)
+
  key='b'*64
  sql(f"USE {db};INSERT INTO import_runs(account_key,status,hourly_limit,total_limit,storage_mb,created_by) VALUES('{key}','running',2,3,16,1)")
  rid=int(sql(f'SELECT MAX(id) FROM {db}.import_runs'))
+ sql(f'UPDATE {db}.import_runs SET delay_seconds=5 WHERE id={rid}')
  assert bridge('reserve',run_id=rid)['ok']
  assert bridge('reserve',run_id=rid)['wait']>0
  sql(f"UPDATE {db}.import_quota SET next_at=DATE_SUB(NOW(),INTERVAL 1 SECOND)")
@@ -40,20 +50,21 @@ try:
  sql(f"UPDATE {db}.import_quota SET next_at=DATE_SUB(NOW(),INTERVAL 1 SECOND) WHERE account_key='{'c'*64}'")
  assert bridge('reserve',run_id=unlimited)['ok']
  print('PASS unlimited hourly mode keeps explicit per-record pacing')
- row=['۱','آزمایشی بیمار','ثبت ۱۴۰۵/۰۶/۳۱','۱۲۳۴۵۶۷۸۹۰','۰۹۱۲۳۴۵۶۷۸۹','info']
+ row=['۱','آزمایشی بیمار','ثبت ۱۴۰۵/۰۶/۳۱','۰۰۰۰۰۰۱۰۰۰','۰۹۰۰۰۰۰۱۰۰۱','info']
  r=record_from_dom(row,'اطلاعات شخصی\nآزمایشی بیمار','سوابق ویزیت و پرداخت\nآزمایشی',[],1,0,'https://app.boghrat.com/clinic/secretary/reception/')
- assert r['national_id']=='1234567890' and r['mobile']=='09123456789'
+ assert r['national_id']=='0000001000' and r['mobile']=='09000001001'
  for link in ['https://evil.test/a','javascript:alert(1)','http://127.0.0.1/','https://app.boghrat.com@evil.test/a']:assert allowed_link(link,r['source_url']) is None
- assert bridge('save',run_id=rid,record=r,next_page=1,next_row=1)['ok']
- assert bridge('save',run_id=rid,record=r,next_page=1,next_row=1)['duplicate']
+ assert archive(rid,r,next_page=1,next_row=1)['ok']
+ assert archive(rid,r,next_page=1,next_row=1)['duplicate']
  assert sql(f'SELECT COUNT(*) FROM {db}.import_records')=='1'
  r['history']+='\nیادداشت دوم'
- assert bridge('save',run_id=rid,record=r,next_page=1,next_row=1)['duplicate']
+ assert archive(rid,r,next_page=1,next_row=1)['duplicate']
  assert sql(f'SELECT COUNT(*) FROM {db}.import_versions')=='1'
  assert sql(f'SELECT COUNT(*) FROM {db}.patients')=='0'
  assert sql(f'SELECT COUNT(*) FROM {db}.physio_payments')=='0'
- assert bridge('reserve',run_id=rid)['stop']
- assert sql(f'SELECT status FROM {db}.import_runs WHERE id={rid}')=='limit'
+ assert sql(f'SELECT processed FROM {db}.import_runs WHERE id={rid}')=='1'
+ sql(f'UPDATE {db}.import_runs SET total_limit=1 WHERE id={rid}')
+ assert bridge('reserve',run_id=rid)['limit']
  print('PASS Persian normalization, safe links, deduplication, history preservation and total cap')
  print('PASS raw archive does not silently create patient or financial records')
  auto=json.loads(php("$db->exec('ALTER TABLE patients AUTO_INCREMENT=7000');setsetting('import_auto_register','1');echo json_encode(importRegisterPending(1));"))
@@ -64,40 +75,40 @@ try:
  assert sql(f"SELECT MAX(pid) FROM {db}.patients")=='7001'
  sql(f"USE {db};INSERT INTO import_runs(account_key,status,hourly_limit,total_limit,storage_mb,created_by) VALUES('{key}','running',300,5,16,1)")
  auto_run=int(sql(f'SELECT MAX(id) FROM {db}.import_runs'))
- row2=['۲','سروش میثمی فرد','ثبت ۱۴۰۵/۰۶/۳۱','۴۷۱۱۳۳۳۵۰۹','۰۹۱۲۳۲۶۱۰۲۹','info']
- personal2='''اطلاعات مراجعه کننده سروش میثمی فرد
+ row2=['۲','نام و نام خانوادگی مصنوعی','ثبت ۱۴۰۵/۰۶/۳۱','۰۰۰۰۰۰۱۰۰۲','۰۹۰۰۰۰۰۱۰۰۳','info']
+ personal2='''اطلاعات مراجعه کننده نام و نام خانوادگی مصنوعی
 person اطلاعات شخصی
-سروش میثمی فرد
-موبایل: 09123261029 تلفن منزل: 09128001093
-معرف: مادر
+نام و نام خانوادگی مصنوعی
+موبایل: 09000001003 تلفن منزل: 09000001004
+معرف: معرف مصنوعی
 ثبت در بقراط: 1405/6/28 ثبت در مطب: 1405/6/28
-کد ملی: 4711333509 نام پدر: امیر محمد
+کد ملی: 0000001002 نام پدر: پدر مصنوعی
 وضعیت تاهل: مجرد
 تاریخ تولد: 1383/7/3 سن: 21 سال و 11 ماه و 28 روز
-آدرس: فرمانیه لواسان شرقی نوریان پ 45
-بیماری های خاص: Ankle sprain
+آدرس: نشانی مصنوعی
+بیماری های خاص: نمونهٔ بالینی مصنوعی
 -برچسب حذف شده-
 assignment فرم های اختصاصی مراجعه کننده
 فرم پذیرش'''
  r2=record_from_dom(row2,personal2,'سوابق ویزیت و پرداخت\nآزمایشی',[],1,1,'https://app.boghrat.com/clinic/secretary/reception/')
- assert r2['profile']['phone_home']=='09128001093'
- assert r2['profile']['referral_source']=='مادر'
- assert r2['profile']['father_name']=='امیر محمد'
+ assert r2['profile']['phone_home']=='09000001004'
+ assert r2['profile']['referral_source']=='معرف مصنوعی'
+ assert r2['profile']['father_name']=='پدر مصنوعی'
  assert r2['profile']['marital_status']=='مجرد'
  assert r2['profile']['birth_jalali']=='1383/7/3'
- assert r2['profile']['address']=='فرمانیه لواسان شرقی نوریان پ 45'
- assert r2['profile']['medical_conditions']=='Ankle sprain'
+ assert r2['profile']['address']=='نشانی مصنوعی'
+ assert r2['profile']['medical_conditions']=='نمونهٔ بالینی مصنوعی'
  history2='''سه شنبه - 1405/6/31
 ساعت 10:00
-کد نوبت: 47748304
-assignment_ind نیما البرزی
+کد نوبت: 71001005
+assignment_ind درمانگر مصنوعی 1
 local_hospital بابت: نرمال
 location_on به صورت: حضوری
 info وضعیت: غایب در مطب
 یکشنبه - 1405/6/29
 ساعت 10:00
-کد نوبت: 47696990
-assignment_ind نیما البرزی
+کد نوبت: 71001006
+assignment_ind درمانگر مصنوعی 1
 local_hospital بابت: ویزیت درمان
 location_on به صورت: حضوری
 info وضعیت: ویزیت شده
@@ -108,8 +119,8 @@ shopping_basket کالاهای ثبت شده: 1 ⨯ ملحفه، 1 ⨯ ساک د
 مانده بدهی: 1,250,000 تومان'''
  hs=extract_history_summary(history2)
  assert len(hs['events'])==2
- assert hs['events'][0]['appointment_code']=='47748304'
- assert hs['events'][1]['appointment_code']=='47696990'
+ assert hs['events'][0]['appointment_code']=='71001005'
+ assert hs['events'][1]['appointment_code']=='71001006'
  assert hs['events'][1]['services']=='فیزیو یک (بدون ورزش)'
  assert 'ملحفه' in hs['events'][1]['goods']
  assert any('مانده بدهی' in x for x in hs['financial_lines'])
@@ -147,17 +158,17 @@ attach_money پرداختی های مراجعه کننده: (مجموع پردا
  r2['history']=history2
  r2['history_summary']=hs
  r2['forms']={'assignment فرم پذیرش':'فرم پذیرش آزمایشی'}
- saved=bridge('save',run_id=auto_run,record=r2,next_page=1,next_row=2)
+ saved=archive(auto_run,r2,next_page=1,next_row=2)
  assert saved['ok'] and saved['registration']['status']=='created'
  assert sql(f'SELECT MAX(pid) FROM {db}.patients')=='7002'
- assert sql(f'SELECT COUNT(*) FROM {db}.import_patient_events WHERE record_id=(SELECT id FROM {db}.import_records WHERE national_id="4711333509")')=='2'
- assert int(sql(f'SELECT COUNT(*) FROM {db}.import_financial_lines WHERE record_id=(SELECT id FROM {db}.import_records WHERE national_id="4711333509")'))>=1
+ assert sql(f'SELECT COUNT(*) FROM {db}.import_patient_events WHERE record_id=(SELECT id FROM {db}.import_records WHERE national_id="0000001002")')=='2'
+ assert int(sql(f'SELECT COUNT(*) FROM {db}.import_financial_lines WHERE record_id=(SELECT id FROM {db}.import_records WHERE national_id="0000001002")'))>=1
  # Rebuild one synthetic record with structured source-finance transactions.
  r2['history']=finance_history
  r2['history_summary']=fh
- saved=bridge('save',run_id=auto_run,record=r2,next_page=1,next_row=2)
+ saved=archive(auto_run,r2,next_page=1,next_row=2)
  assert saved['ok']
- rid2=sql(f'SELECT id FROM {db}.import_records WHERE national_id="4711333509"')
+ rid2=sql(f'SELECT id FROM {db}.import_records WHERE national_id="0000001002"')
  assert sql(f'SELECT COUNT(*) FROM {db}.import_event_services WHERE record_id={rid2}')=='2'
  assert sql(f'SELECT SUM(COALESCE(amount_toman,0)) FROM {db}.import_event_services WHERE record_id={rid2}')=='7000000'
  assert sql(f'SELECT COUNT(*) FROM {db}.import_financial_transactions WHERE record_id={rid2} AND tx_type="payment"')=='2'
@@ -167,16 +178,16 @@ attach_money پرداختی های مراجعه کننده: (مجموع پردا
  assert sql(f'SELECT COUNT(*) FROM {db}.import_event_services WHERE record_id={rid2} AND service_id IS NOT NULL')=='2'
  assert sql(f'SELECT COUNT(*) FROM {db}.import_event_goods WHERE record_id={rid2} AND inventory_item_id IS NOT NULL')=='1'
  fields=sql(f"SELECT CONCAT_WS('|',phone_cell,phone_home,national_id,father_name,marital_status,referral_source,address,medical_conditions,DATE_FORMAT(DOB,'%Y-%m-%d'),DATE_FORMAT(source_registered_date,'%Y-%m-%d'),DATE_FORMAT(clinic_registered_date,'%Y-%m-%d')) FROM {db}.patients WHERE pid=7002")
- assert fields=='09123261029|09128001093|4711333509|امیر محمد|مجرد|مادر|فرمانیه لواسان شرقی نوریان پ 45|Ankle sprain|2004-09-24|2026-09-19|2026-09-19',fields
+ assert fields=='09000001003|09000001004|0000001002|پدر مصنوعی|مجرد|معرف مصنوعی|نشانی مصنوعی|نمونهٔ بالینی مصنوعی|2004-09-24|2026-09-19|2026-09-19',fields
  print('PASS configurable case-number sequence, structured Boghrat profile mapping, visit/financial summary and automatic registration')
  # Shared family mobile numbers must not merge different patient names.
  sql(f"USE {db};INSERT INTO import_runs(account_key,status,hourly_limit,total_limit,storage_mb,created_by) VALUES('{'d'*64}','running',300,5,16,1)")
  shared_run=int(sql(f'SELECT MAX(id) FROM {db}.import_runs'))
- shared_a=record_from_dom(['1','نام اول','x','','09121111111','info'],'اطلاعات شخصی\nنام اول\nموبایل: 09121111111','سوابق ویزیت و پرداخت\nآزمایشی',[],1,0,'https://app.boghrat.com/clinic/secretary/reception/')
- shared_b=record_from_dom(['2','نام دوم','x','','09121111111','info'],'اطلاعات شخصی\nنام دوم\nموبایل: 09121111111','سوابق ویزیت و پرداخت\nآزمایشی',[],1,1,'https://app.boghrat.com/clinic/secretary/reception/')
- assert bridge('save',run_id=shared_run,record=shared_a,next_page=1,next_row=1)['ok']
- assert bridge('save',run_id=shared_run,record=shared_b,next_page=1,next_row=2)['ok']
- pids=sql(f"SELECT GROUP_CONCAT(pid ORDER BY pid) FROM {db}.import_records WHERE mobile='09121111111'")
+ shared_a=record_from_dom(['1','نام اول','x','','09000001007','info'],'اطلاعات شخصی\nنام اول\nموبایل: 09000001007','سوابق ویزیت و پرداخت\nآزمایشی',[],1,0,'https://app.boghrat.com/clinic/secretary/reception/')
+ shared_b=record_from_dom(['2','نام دوم','x','','09000001007','info'],'اطلاعات شخصی\nنام دوم\nموبایل: 09000001007','سوابق ویزیت و پرداخت\nآزمایشی',[],1,1,'https://app.boghrat.com/clinic/secretary/reception/')
+ assert archive(shared_run,shared_a,next_page=1,next_row=1)['ok']
+ assert archive(shared_run,shared_b,next_page=1,next_row=2)['ok']
+ pids=sql(f"SELECT GROUP_CONCAT(pid ORDER BY pid) FROM {db}.import_records WHERE mobile='09000001007'")
  assert len(set(pids.split(',')))==2,pids
  print('PASS shared mobile does not merge different patient names')
  assert php("$x=importEncrypt('synthetic-test-secret');if(str_contains($x,'synthetic-test-secret')||importDecrypt($x)!=='synthetic-test-secret')exit(2);echo 'ok';")=='ok'
@@ -186,8 +197,8 @@ attach_money پرداختی های مراجعه کننده: (مجموع پردا
  sql(f"USE {db};INSERT INTO staff(username,name,password_hash,role) VALUES('qa_admin','مدیر آزمایشی','invalid','admin')")
  admin_id=sql(f"SELECT id FROM {db}.staff WHERE username='qa_admin'")
  html=php("require '"+str(root/'app/ui.php')+"';require '"+str(root/'app/admin-views.php')+"';$_SESSION=['uid'=>"+admin_id+",'csrf'=>str_repeat('a',64)];importsView();")
- assert 'تعداد استخراج در هر ساعت' in html and 'فاصله بین واکشی‌ها' in html and 'تعداد کل استخراج' in html and 'لینک ورود به بقراط' in html
- assert 'شماره پرونده بعدی' in html and 'ثبت خودکار رکوردهای واکشی‌شده' in html
+ assert 'تعداد استخراج در هر ساعت' in html and 'فاصله بین واکشی‌ها' in html and 'سقف کل انتقال' in html and 'لینک ورود به بقراط' in html
+ assert 'شماره پرونده بعدی' in html and 'ثبت خودکار پرونده بیماران' in html
  assert 'synthetic-test-secret' not in html
  print('PASS Persian import settings render without revealing stored credentials')
  # Therapist schedules are enforced only after a schedule is defined.
@@ -229,9 +240,10 @@ attach_money پرداختی های مراجعه کننده: (مجموع پردا
  assert auditmod.safe_route('https://evil.example/dashboard') is None
  print('PASS capability audit same-origin and destructive-route guards')
  # Make a separate run with a full quota to exercise storage ceiling without real files.
- sql(f"USE {db};INSERT INTO import_runs(account_key,status,hourly_limit,total_limit,storage_mb,created_by) VALUES('{key}','running',2,10,0,1)")
+ sql(f"USE {db};INSERT INTO import_runs(account_key,status,hourly_limit,total_limit,storage_mb,created_by) VALUES('{key}','running',2,10,1,1)")
  second=int(sql(f'SELECT MAX(id) FROM {db}.import_runs'))
- assert bridge('save',run_id=second,record=r,next_page=2,next_row=0)['stop']
+ sql(f"UPDATE {db}.import_versions SET bytes=1048576 WHERE record_id=(SELECT MIN(id) FROM {db}.import_records)")
+ assert archive(second,r,next_page=2,next_row=0)['stop']
  assert sql(f'SELECT status FROM {db}.import_runs WHERE id={second}')=='space'
  print('PASS storage ceiling preserves existing records and cursor')
 finally:
