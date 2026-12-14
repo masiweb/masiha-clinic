@@ -14,7 +14,17 @@ The installer refuses an existing configuration or database. It generates target
 
 For an IP-only test host use `sudo bash setup.sh SERVER_IP --ip-only`. The browser gateway requires HTTPS.
 
-1. Read the initial administrator credentials locally from `/etc/masiha-clinic/install.json`; never commit them.
+### Display initial administrator credentials
+
+Run this command on the installed server to display only the initial admin username and password, without exposing other installation secrets:
+
+```bash
+sudo python3 -c 'import json; d=json.load(open("/etc/masiha-clinic/install.json")); print("Username:", d["admin_user"]); print("Password:", d["admin_password"])'
+```
+
+Keep the output private. The installation file is not updated when the administrator changes their password in the application.
+
+1. Read the initial administrator credentials locally using the command above; never commit them.
 2. Sign in over HTTPS and open /imports. Configure the actual account and exact clinic name, next case number, and enable automatic patient registration. Set a positive total limit or zero for unlimited; the initial default is 300. Hourly and disk limits still apply.
 3. The browser starts automatically. After configuring the account, allow the supervisor to switch profiles; the browser button opens a new tab and connects automatically. Navigate to the official Boghrat login page and complete source login if needed. No manual systemd setup is required.
 4. Start from page 1 / row 1. A new run scans the list from the beginning and skips previously verified records. Resume preserves the prior run. Reset imported data is a separate administrator-confirmed operation; it requires a stopped worker, verifies ownership, and creates private backups before deleting. It refuses ambiguous/manual/legacy records. Backup files remain private under `/var/lib/masiha-clinic/import-reset-backups`.
