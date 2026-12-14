@@ -4,6 +4,9 @@ from schema_plan import apply_empty, steps
 
 list(steps())
 root=pathlib.Path(__file__).resolve().parent.parent
+# Complete non-database runtime prerequisites before creating any persistent
+# database/config state, so a package/network failure can be retried safely.
+subprocess.run(['bash',str(root/'deploy'/'install-report-exporter.sh')],check=True)
 cfg=pathlib.Path('/etc/masiha-clinic');cfg.mkdir(mode=0o750,exist_ok=True)
 p=cfg/'install.json'
 if not p.exists():
@@ -26,5 +29,4 @@ for d in ['/var/lib/masiha-clinic','/var/lib/masiha-clinic/documents','/var/back
 subprocess.run(['chown','-R','www-data:www-data','/var/lib/masiha-clinic'],check=True)
 subprocess.run(['php',str(root/'deploy'/'seed.php')],input=json.dumps(c).encode(),check=True)
 subprocess.run(['php',str(root/'deploy'/'import-boghrat-catalog.php')],check=True)
-subprocess.run(['bash',str(root/'deploy'/'install-report-exporter.sh')],check=True)
 print('Standalone database and private configuration ready')

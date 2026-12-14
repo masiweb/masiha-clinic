@@ -1,0 +1,22 @@
+[Unit]
+Description=Masiha loopback-only browser VNC
+Wants=masiha-browser-display.service
+After=masiha-browser-display.service
+PartOf=masiha-browser-display.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+Environment=HOME=/var/lib/masiha-clinic/importer/chrome-home
+ExecStart=/usr/bin/x11vnc -display :99 -auth /run/masiha-browser/Xauthority -listen 127.0.0.1 -localhost -rfbport 5900 -forever -shared -nopw -noxdamage
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/tmp
+
+[Install]
+WantedBy=multi-user.target

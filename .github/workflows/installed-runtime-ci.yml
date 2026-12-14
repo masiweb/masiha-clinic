@@ -1,0 +1,57 @@
+name: Installed runtime smoke test
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fresh-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate shell and schema sources
+        run: |
+          find deploy -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          bash -n setup.sh
+          python3 tests/live_release.py
+      - name: Install using the actual release installer with a restrictive checkout
+        run: |
+          chmod -R go-rwx app public deploy importer
+          sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+          sudo runuser -u www-data -- test -r /var/www/masiha-clinic/deploy/browser-supervisor.py
+          sudo runuser -u www-data -- test -r /var/www/masiha-clinic/deploy/release.json
+          sudo bash -c 'test "$(git -C "$PWD" rev-parse HEAD)" = "$(jq -r .commit /var/www/masiha-clinic/deploy/release.json)"'
+      - name: Check service and runtime health
+        run: |
+          sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
+          sudo systemd-analyze verify /etc/systemd/system/masiha-browser-display.service /etc/systemd/system/masiha-manual-browser.service /etc/systemd/system/masiha-browser-vnc.service /etc/systemd/system/masiha-browser-web.service /etc/systemd/system/masiha-importer.service /etc/systemd/system/masiha-importer.timer
+      - name: Run installed-runtime browser and media regression tests
+        working-directory: importer
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /opt/masiha-importer/browsers
+        run: |
+          timeout 300s /opt/masiha-importer/venv/bin/python -m unittest -v \
+            test_worker_media_ui \
+            test_worker_readiness_ui
+      - name: Real synthetic CDP download in the installed worker's isolation
+        run: |
+          sudo systemd-run --quiet --wait --pipe --collect --property=User=www-data --property=Group=www-data --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ProtectHome=true --property=NoNewPrivileges=true --property=ReadWritePaths=/var/lib/masiha-clinic/importer --property=RuntimeMaxSec=40 --setenv=TMPDIR=/var/lib/masiha-clinic/importer/controller-tmp --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/deploy/check-import-download.py
+      - name: Reject a second fresh initialization
+        run: |
+          if sudo bash setup.sh 127.0.0.1 --ip-only; then
+            echo "Fresh installer accepted an existing database"
+            exit 1
+          fi
+      - name: Service restart smoke test
+        run: |
+          sudo systemctl restart masiha-browser-display.service masiha-manual-browser.service masiha-browser-vnc.service masiha-browser-web.service
+          sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
+      - name: Bounded service diagnostics on failure
+        if: failure()
+        run: |
+          sudo systemctl --failed --no-pager
+          sudo journalctl -u masiha-browser-display -u masiha-manual-browser -u masiha-browser-vnc -u masiha-browser-web -n 80 --no-pager
