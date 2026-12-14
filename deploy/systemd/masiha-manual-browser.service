@@ -1,0 +1,28 @@
+[Unit]
+Description=Masiha account-scoped Chromium browser
+Wants=masiha-browser-display.service network-online.target
+After=masiha-browser-display.service network-online.target mariadb.service
+PartOf=masiha-browser-display.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+Environment=DISPLAY=:99
+Environment=XAUTHORITY=/run/masiha-browser/Xauthority
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers
+Environment=HOME=/var/lib/masiha-clinic/importer/chrome-home
+Environment=XDG_CONFIG_HOME=/var/lib/masiha-clinic/importer/chrome-config
+Environment=XDG_CACHE_HOME=/var/lib/masiha-clinic/importer/chrome-cache
+ExecStart=/opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/deploy/browser-supervisor.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/masiha-clinic/importer
+
+[Install]
+WantedBy=multi-user.target

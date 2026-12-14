@@ -1,0 +1,21 @@
+[Unit]
+Description=Masiha shared private X11 display
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+RuntimeDirectory=masiha-browser
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/bin/sh -c 'touch /run/masiha-browser/Xauthority; /usr/bin/xauth -f /run/masiha-browser/Xauthority add :99 . "$$(/usr/bin/mcookie)"'
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x900x24 -nolisten tcp -auth /run/masiha-browser/Xauthority
+ExecStartPost=/bin/sh -c 'for i in $$(seq 1 50); do DISPLAY=:99 XAUTHORITY=/run/masiha-browser/Xauthority /usr/bin/xdpyinfo >/dev/null 2>&1 && exit 0; sleep 0.2; done; exit 1'
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

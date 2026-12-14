@@ -30,6 +30,7 @@ sed -i 's/fastcgi_param MASIHA_COOKIE_SECURE 0;/fastcgi_param MASIHA_COOKIE_SECU
 nginx -t
 systemctl reload php8.3-fpm nginx
 
+bash "$ROOT/deploy/check-install.sh" "https://$DOMAIN"
 curl -fsS --max-time 15 "https://$DOMAIN/health"
 echo
 printf 'Domain enabled: https://%s\n' "$DOMAIN"

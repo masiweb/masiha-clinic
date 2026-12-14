@@ -4,6 +4,10 @@ umask 027
 
 [[ $EUID = 0 ]] || { echo 'Run with sudo/root'; exit 1; }
 
+[[ ! -e /etc/masiha-clinic/config.php && ! -e /etc/masiha-clinic/install.json ]] || {
+  echo 'Existing configuration: use the matching runtime repair or validated upgrade, never fresh setup.'
+  exit 1
+}
 source /etc/os-release
 [[ ${ID:-} = ubuntu && ${VERSION_ID:-} = 24.04 ]] || {
   echo 'Ubuntu 24.04 is required'
@@ -69,6 +73,10 @@ apt-get update
 apt-get install -y   ca-certificates curl git jq rsync unzip zip openssl cron   nginx mariadb-server   php8.3-fpm php8.3-cli php8.3-mysql php8.3-mbstring php8.3-intl   php8.3-curl php8.3-gd php8.3-xml php8.3-zip   python3 python3-venv python3-pip python3-requests   xvfb xauth   certbot python3-certbot-nginx
 
 systemctl enable --now mariadb php8.3-fpm nginx cron
+[[ -z $(mariadb -Nse "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='masiha_clinic'") ]] || {
+  echo 'Existing clinic database: fresh setup refuses to overwrite it.'
+  exit 1
+}
 
 echo '[2/9] Initializing database and private configuration...'
 python3 "$ROOT/deploy/init.py"
@@ -111,8 +119,9 @@ rm -f /etc/nginx/sites-enabled/default
 nginx -t
 systemctl reload php8.3-fpm nginx
 
-echo '[6/9] Installing Boghrat importer and Chromium...'
+echo '[6/9] Installing Boghrat importer, shared browser and SMS worker...'
 bash "$ROOT/deploy/install-importer.sh"
+bash "$ROOT/deploy/install-sms-worker.sh"
 
 echo '[7/9] Installing backup job...'
 install -m 700 "$ROOT/deploy/backup.sh" /usr/local/sbin/masiha-backup
@@ -137,6 +146,12 @@ systemctl is-active mariadb
 systemctl is-active php8.3-fpm
 systemctl is-active nginx
 systemctl is-active masiha-importer.timer
+if (( USE_SSL )); then
+  bash "$APP/deploy/check-install.sh" "https://$TARGET"
+else
+  bash "$APP/deploy/check-install.sh"
+  echo 'Browser access through the panel is unavailable until HTTPS is configured.'
+fi
 
 echo
 echo 'Boghrat outbound-network preflight:'
@@ -155,8 +170,8 @@ Private storage: /var/lib/masiha-clinic
 Importer service: masiha-importer.service
 Importer timer: masiha-importer.timer
 
-Test URL:
-  http://$TARGET/
+Application URL:
+  $CHECK_URL (health endpoint)
 
 Logs:
   journalctl -fu masiha-importer.service -o cat
