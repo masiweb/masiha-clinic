@@ -18,8 +18,12 @@ jobs:
           find deploy -name '*.sh' -print0 | xargs -0 -n1 bash -n
           bash -n setup.sh
           python3 tests/live_release.py
-      - name: Install using the actual release installer on a disposable VM
-        run: sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+      - name: Install using the actual release installer with a restrictive checkout
+        run: |
+          chmod -R go-rwx app public deploy importer
+          sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+          sudo runuser -u www-data -- test -r /var/www/masiha-clinic/deploy/browser-supervisor.py
+          sudo bash -c 'test "$(git -C "$PWD" rev-parse HEAD)" = "$(jq -r .commit /var/www/masiha-clinic/deploy/release.json)"'
       - name: Check service and runtime health
         run: sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
       - name: Reject a second fresh initialization
