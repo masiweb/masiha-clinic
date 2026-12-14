@@ -5,7 +5,7 @@ from unittest.mock import patch, Mock
 import worker
 import source_id_worker as sid
 from test_source_id_integration import SourceIdIntegration
-from test_timeline_v2_integration import ROOT
+from test_timeline_v2_integration import ROOT, SOURCE
 
 class LiveDB(SourceIdIntegration):
     @classmethod
@@ -47,6 +47,8 @@ class LiveDB(SourceIdIntegration):
             self.assertEqual(bad['error'],'source_id_unconfirmed')
             good=op('timeline_save',identity=identity,**args)
             self.assertTrue(good['ok'],good)
+            self.complete_empty_media_scans(None,good['record_id'],key,SOURCE,self.storage)
+            worker.checkpoint('checkpoint_finish',key,3,0,new_record=bool(good.get('new_record')))
             self.assertEqual(self.sql(f"SELECT COUNT(DISTINCT pid) FROM boghrat_patient_source_ids WHERE account_key='{account}'"),'2')
             self.assertEqual(int(op('source_id_live_progress')['progress']['completed']),2)
             self.assertEqual(int(op('source_id_live_progress')['progress']['captured']),3)

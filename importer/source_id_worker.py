@@ -188,6 +188,7 @@ _LIVE_HOLD={'timeline_attachment_ownership_unconfirmed','timeline_attachment_dat
             'timeline_position_unconfirmed','source_id_legacy_review','legacy_patient_name_key_review','timeline_attachment_ownership_unconfirmed','timeline_attachment_date_unconfirmed','source_id_national_conflict','source_id_ownership_conflict',
             'admission_form_review','appointment_items_reconciliation_review','appointment_mapping_review',
             'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
+            'gallery_scan_incomplete','documents_scan_incomplete',
             'source_id_profile_unconfirmed','profile_name_unconfirmed','profile_name_conflict','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
 _LIST_MOVED={'source_id_list_changed','list_changed_resume_review'}
 _TAB_REVIEW={'attachment_source_edits_unconfirmed','source_edit_state_unconfirmed',
@@ -203,8 +204,12 @@ def live_record(w,page,c,storage,r,n,ids,target):
     if target['status']=='complete':
         if not target['record_id'] or not target['native_verified']:
             raise w.Stop('source_id_mapping_missing','blocked')
+        if not target.get('media_complete',True):
+            raise w.Stop('source_id_media_checkpoint_inconsistent','blocked')
         return
-    if target['finance_status']=='pending' and target['error_code']=='finance_review_pending':return
+    if (target['finance_status']=='pending' and target['error_code']=='finance_review_pending'
+            and target.get('media_complete',False)):
+        return
     loc=dict(ordinal=ordinal,source_id=identifier,page=n,row=index)
     observed=False
     phase='list'
@@ -263,7 +268,9 @@ def live_record(w,page,c,storage,r,n,ids,target):
             if live['status']=='complete':
                 if not live['record_id'] or not live['native_verified']:raise w.Stop('source_id_mapping_missing','blocked')
                 return
-            if live['finance_status']=='pending' and live['error_code']=='finance_review_pending':return
+            if (live['finance_status']=='pending' and live['error_code']=='finance_review_pending'
+                    and live.get('media_complete',False)):
+                return
             phase='record'
             w._guard_previous_name_keys(page,snapshot,index=index)
             revisit=live['status']=='incomplete'

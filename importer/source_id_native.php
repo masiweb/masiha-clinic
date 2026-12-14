@@ -11,6 +11,16 @@ function sourceIdMode(int $runId): bool {
  return (bool)q("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='boghrat_source_id_runs'")->fetchColumn() &&
   (bool)q('SELECT 1 FROM boghrat_source_id_runs WHERE run_id=?',[$runId])->fetchColumn();
 }
+function sourceIdMediaScansComplete(int $recordId): bool {
+ if($recordId<1)return false;
+ $gallery=q("SELECT (status='complete' AND saved_count=expected_count)
+             FROM import_media_scans WHERE record_id=? AND source_scope='gallery'
+             ORDER BY updated_at DESC,scope_key DESC LIMIT 1",[$recordId])->fetchColumn();
+ $documents=q("SELECT (status='complete' AND saved_count=expected_count)
+               FROM import_media_scans WHERE record_id=? AND source_scope='documents'
+               ORDER BY updated_at DESC,scope_key DESC LIMIT 1",[$recordId])->fetchColumn();
+ return (bool)$gallery && (bool)$documents;
+}
 function sourceIdLiveMode(int $runId):bool{
  return (bool)q("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='boghrat_source_id_live_runs'")->fetchColumn() &&
   (bool)q('SELECT 1 FROM boghrat_source_id_live_runs WHERE run_id=?',[$runId])->fetchColumn();

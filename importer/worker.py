@@ -951,6 +951,12 @@ def _gallery_original(page,thumb,thumbnail_url,root_marker='data-masiha-gallery-
   return link
  action=thumb.evaluate("""img=>!!img.closest('button,[role="button"],[ng-click],[data-ng-click],[onclick]')""")
  if not action:
+  # Boghrat's thumbnail is itself the original downloadable image in this
+  # layout (equivalent to the user's Save image as… action). Use the exact
+  # authenticated, visible image URL; byte signature and origin are checked
+  # again by _save_visible_image.
+  loaded=thumb.evaluate("""(img,url)=>img.complete&&img.naturalWidth>0&&(img.currentSrc||img.src)===url""",thumbnail_url)
+  if loaded:return thumbnail_url
   raise Stop('gallery_original_unconfirmed')
  candidates=page.locator('.view-ehr-documents img:visible, [role="dialog"]:visible img:visible')
  inspect=r"""(images,{original,marker})=>{
@@ -1199,7 +1205,7 @@ def _recoverable_media_error(exc):
 
 def scan_gallery(page,record_id,record_source_key,source_url,storage):
  photo_count=_ehr_filter_count(page,'عکس ها')
- scope_key='gallery' if photo_count==0 else 'gallery:original'
+ scope_key='gallery:original'
  if _media_scan_done(record_id,scope_key,photo_count):
   return {'skipped':True,'saved':0,'expected':photo_count,'empty':photo_count==0}
  if photo_count==0:
@@ -1315,6 +1321,20 @@ def scan_documents(page,record_id,record_source_key=None,source_url=None,storage
  else:
   _mark_scan(record_id,'documents','documents',None,count,0,0,'partial','documents_download_pending')
  return {'skipped':False,'saved':0,'expected':count,'empty':False,'partial':True,'error':'documents_download_pending'}
+
+
+def scan_patient_media(page,record_id,record_source_key,source_url,storage):
+ gallery=scan_gallery(page,record_id,record_source_key,source_url,storage)
+ if gallery.get('partial'):
+  reason=re.sub(r'[^a-z0-9_]+','_',str(gallery.get('error') or 'partial').lower())[:70]
+  raise Stop('gallery_scan_incomplete','blocked',{'stage':'gallery_scan','reason':reason})
+ documents=scan_documents(page,record_id,record_source_key,source_url,storage)
+ if documents.get('partial'):
+  reason=re.sub(r'[^a-z0-9_]+','_',str(documents.get('error') or 'partial').lower())[:70]
+  raise Stop('documents_scan_incomplete','blocked',{'stage':'documents_scan','reason':reason})
+ print('Patient media scan: gallery=%s/%s documents=%s/%s' % (
+  gallery.get('saved',0),gallery.get('expected',0),documents.get('saved',0),documents.get('expected',0)),flush=True)
+ return {'gallery':gallery,'documents':documents}
 
 
 _EHR_DIALOG_TARGETS=r"""(ehr, {main,visit})=>{
@@ -2506,16 +2526,40 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
                forms=record['form_fields'],files=files,revisit=revisit,profile_photo=profile_photo,
                history_finance_mismatch=history_finance_mismatch,history_finance_detail=history_finance_detail,**review_args)
   if saved.get('stop'):raise Stop('operator_pause','paused')
-  if saved.get('finance_pending'):
-   diagnostic=saved['diagnostic']
-   ref=saved['case_ref']
+  finance_pending=bool(saved.get('finance_pending'))
+  if finance_pending:
+   diagnostic=saved.get('diagnostic','')
+   ref=saved.get('case_ref','')
    if re.fullmatch(r'finance_[a-z_]+',diagnostic) and re.fullmatch(r'[a-f0-9]{32}',ref):
     print(f'Importer finance review case={ref} code={diagnostic}',flush=True)
-   return 'finance_review_pending'
-  if not saved.get('ok'):
+  elif not saved.get('ok'):
    error=saved.get('error','local_storage_error')
    if error=='timeline_write_retry':raise Stop(error)
    raise Stop(error,'blocked',saved.get('detail') or ({'reason':saved['diagnostic']} if saved.get('diagnostic') else None))
+
+  if source_id_proof:
+   record_id=int(saved.get('record_id') or 0)
+   if record_id<1:raise Stop('media_record_mapping_missing','blocked')
+   # timelineSave has committed the verified patient/source-ID binding. Reopen
+   # the exact row only for the two independent media areas, then close it
+   # before the checkpoint can become complete.
+   assert_list()
+   bound_row=bind_row()
+   _open_patient_file(page,bound_row)
+   try:
+    media_ehr=page.locator('.view-ehr-documents:visible')
+    check_panel(module,media_ehr,source_id_proof['source_id'])
+    scan_patient_media(page,record_id,identity['source_key'],c['source_url'],staged)
+   finally:
+    close_patient_file(page)
+    if verified_row is not None:
+     try:verified_row.evaluate("row=>row.removeAttribute('data-masiha-verified-row')")
+     except Exception:pass
+   assert_list()
+   if not finance_pending:
+    checkpoint('checkpoint_finish',identity['source_key'],number,index,revisit,
+               new_record=bool(saved.get('new_record')))
+  if finance_pending:return 'finance_review_pending'
   return ''
 
 
@@ -2685,8 +2729,10 @@ def finish_record(key,number,index,revisit,error):
  if not linked:raise Stop('previous_patient_unlinked','blocked')
 
 
-def checkpoint(op,key,number,index,revisit=False,error='',repair=False):
- result=bridge(op,run_id=RUN,source_key=key,page=number,row=index,revisit=revisit,error_code=error,repair=repair)
+def checkpoint(op,key,number,index,revisit=False,error='',repair=False,new_record=None):
+ args=dict(run_id=RUN,source_key=key,page=number,row=index,revisit=revisit,error_code=error,repair=repair)
+ if new_record is not None:args['new_record']=bool(new_record)
+ result=bridge(op,**args)
  if not result.get('ok'):
   if result.get('stop'):raise Stop('operator_pause','paused')
   raise Stop(result.get('error','local_storage_error'))

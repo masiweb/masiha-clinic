@@ -89,7 +89,8 @@ function timelinePatient(array $identity, array $run,array $route): array {
      $national?'national':'contact',$pid,hash('sha256','{}')]);
   $recordId=timelineLastId();
  }
- return [$recordId,$pid,(bool)$record];
+ $newRecord=!$record || (int)($record['run_id']??0)===(int)$run['id'];
+ return [$recordId,$pid,$newRecord];
 }
 
 function timelineService(string $name): array {
@@ -156,7 +157,20 @@ function timelinePractitionerKey(string $name):string {
  return mb_strtolower(preg_replace('/^(?:(?:آقای|خانم|آقا|دکتر) )+/u','',$name));
 }
 
-function timelinePractitioner(string $name):int {
+// Source-ID mode has already bound the patient and source account before
+// timelineSession runs. The installed worker opts into historical catalog
+// bootstrap; other callers and legacy imports remain review-only by default.
+function timelineBootstrapCatalogEnabled(int $runId):bool {
+ return getenv('MASIHA_BOOTSTRAP_SOURCE_CATALOG')==='1' && sourceIdMode($runId);
+}
+
+function timelinePractitioner(string $name,bool $createHistorical=false,string $sourceRole=''):int {
+ $name=trim($name);
+ if($name===''){
+  timelineRequire($createHistorical,'appointment_practitioner_unconfirmed');
+  $name='نامشخص (ورودی بقراط)';
+ }
+ timelineRequire(mb_strlen($name)<=160 && !preg_match('/[\p{Cc}]/u',$name),'appointment_practitioner_unconfirmed');
  $key=timelinePractitionerKey($name);
  timelineRequire($key!=='','appointment_practitioner_unconfirmed');
  $explicit=[];
@@ -164,16 +178,66 @@ function timelinePractitioner(string $name):int {
       JOIN import_source_practitioners src ON src.id=m.source_practitioner_id
       JOIN staff s ON s.id=m.staff_id WHERE s.role='therapist' AND s.deleted=0")->fetchAll() as $row)
   if(timelinePractitionerKey($row['source_name'])===$key)$explicit[(int)$row['id']]=true;
- $matches=$explicit;
- if(!$matches){
+ if(count($explicit)===1)return (int)array_key_first($explicit);
+ $matches=[];
+ // Do not silently attach a source doctor to a Masiha therapist account just
+ // because the display names happen to match. An explicit operator mapping
+ // above is honored; otherwise create a disabled placeholder for doctors.
+ if(!$explicit && $sourceRole!=='doctor'){
   foreach(q("SELECT id,name FROM staff WHERE role='therapist' AND deleted=0")->fetchAll() as $row)
    if(timelinePractitionerKey($row['name'])===$key)$matches[(int)$row['id']]=true;
  }
- if(count($matches)!==1)
+ if(count($matches)===1)return (int)array_key_first($matches);
+ if(!$createHistorical)
   throw new TimelineReview('practitioner_mapping_review',null,
-   ['reason'=>$matches?'ambiguous_practitioner_mapping':'unmapped_practitioner',
-    'stage'=>'practitioner_mapping','section'=>'destination','card_type'=>'appointment','candidate_count'=>count($matches)]);
- return (int)array_key_first($matches);
+   ['reason'=>$explicit||$matches?'ambiguous_practitioner_mapping':'unmapped_practitioner',
+    'stage'=>'practitioner_mapping','section'=>'destination','card_type'=>'appointment','candidate_count'=>count($explicit?:$matches)]);
+
+ // Source doctor/therapist roles are kept on the appointment identity row.
+ // This internal staff row is only a disabled placeholder until an operator
+ // assigns a real Masiha user; it is never an active login.
+ $sourceId=importCatalogId('import_source_practitioners',$name);
+ timelineRequire($sourceId>0,'appointment_practitioner_unconfirmed');
+ $mapped=q('SELECT s.id,s.role,s.deleted FROM import_source_practitioner_map m
+      LEFT JOIN staff s ON s.id=m.staff_id WHERE m.source_practitioner_id=?',[$sourceId])->fetch();
+ if($mapped && $mapped['role']==='therapist' && !(int)$mapped['deleted'])return (int)$mapped['id'];
+
+ $username='boghrat_hist_'.substr(hash('sha256',$key),0,48);
+ $existing=q("SELECT id FROM staff WHERE username=? AND role='therapist' AND deleted=0",[$username])->fetchColumn();
+ if($existing)return (int)$existing;
+ if(q('SELECT id FROM staff WHERE username=?',[$username])->fetchColumn()){
+  $username='boghrat_hist_'.substr(hash('sha256',$key.'|'.$sourceId),0,48);
+  $existing=q("SELECT id FROM staff WHERE username=? AND role='therapist' AND deleted=0",[$username])->fetchColumn();
+  if($existing)return (int)$existing;
+  timelineRequire(!q('SELECT id FROM staff WHERE username=?',[$username])->fetchColumn(),'practitioner_placeholder_conflict');
+ }
+ q("INSERT INTO staff(username,name,password_hash,role,active,deleted)
+    VALUES(?,?,?,'therapist',0,0)",[$username,$name,password_hash(bin2hex(random_bytes(32)),PASSWORD_DEFAULT)]);
+ $staffId=timelineLastId();
+ q('INSERT INTO staff_permissions(staff_id,permissions) VALUES(?,?)',
+   [$staffId,json_encode(defaultsFor(''),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)]);
+ // Never replace an existing operator mapping to a different role.
+ if(!$mapped)
+  q("INSERT INTO import_source_practitioner_map(source_practitioner_id,staff_id,mapping_mode)
+     VALUES(?,?,'auto')",[$sourceId,$staffId]);
+ return $staffId;
+}
+
+function timelineClinic(array $run,string $clinicName,bool $createHistorical):int {
+ $clinics=q('SELECT c.id FROM boghrat_timeline_clinics m JOIN clinics c ON c.id=m.clinic_id WHERE m.account_key=?',
+   [$run['account_key']])->fetchAll(PDO::FETCH_COLUMN);
+ if(count($clinics)===1)return (int)$clinics[0];
+ $exact=$clinicName!==''?q('SELECT id FROM clinics WHERE name=?',[$clinicName])->fetchAll(PDO::FETCH_COLUMN):[];
+ if(count($exact)===1)return (int)$exact[0];
+ // Clinic identity is descriptive metadata, not a prerequisite for importing
+ // a verified patient visit. Keep the existing default clinic until an
+ // operator chooses the desired destination later.
+ $default=q('SELECT id FROM clinics WHERE id=1 AND active=1')->fetchColumn();
+ if(!$default)$default=q('SELECT id FROM clinics WHERE active=1 ORDER BY id LIMIT 1')->fetchColumn();
+ if(!$default)$default=q('SELECT id FROM clinics WHERE id=1')->fetchColumn();
+ if(!$default)$default=q('SELECT id FROM clinics ORDER BY id LIMIT 1')->fetchColumn();
+ timelineRequire((bool)$default,'clinic_default_missing');
+ return (int)$default;
 }
 
 function timelineSession(array $event,int $recordId,int $pid,array $run,string $clinicName): array {
@@ -186,14 +250,15 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
         [$run['account_key'],$pid,$code])->fetch();
  $review=timelineHistoryReview($run['account_key'],$pid,$code);
  $practitioner=trim((string)($event['practitioner']??''));
- $role=($event['practitioner_role']??'');
- timelineRequire(in_array($role,['','doctor','therapist'],true) && mb_strlen($practitioner)<=255,'appointment_practitioner_unconfirmed');
+ $rawRole=trim((string)($event['practitioner_role']??''));
+ // Preserve the known source role as metadata only. An absent, unfamiliar or
+ // changing role never prevents importing the appointment.
+ $role=in_array($rawRole,['doctor','therapist'],true)?$rawRole:'';
+ timelineRequire(mb_strlen($practitioner)<=255,'appointment_practitioner_unconfirmed');
+ $bootstrap=timelineBootstrapCatalogEnabled((int)$run['id']);
  if(!empty($map['source_practitioner']) && $practitioner!=='')
   timelineAppointmentRequire(timelinePractitionerKey($map['source_practitioner'])===timelinePractitionerKey($practitioner),
    'appointment_field_mismatch',$event,['field'=>'practitioner'],'appointment_evidence_conflict');
- if(!empty($map['source_practitioner_role']) && $role!=='')
-  timelineAppointmentRequire($map['source_practitioner_role']===$role,'appointment_field_mismatch',
-   $event,['field'=>'practitioner_role'],'appointment_evidence_conflict');
  if ($map) {timelineAppointmentRequire((int)$map['record_id']===$recordId,'mapped_record_mismatch',$event);timelineAppointmentRequire($map['source_date']===$date,'mapped_date_mismatch',$event,['previous_date'=>$map['source_date']]);}
  $existing=(int)($map['session_id']??((($review['decision']??'')==='native')?$review['session_id']:0));
  if ($existing) {
@@ -201,7 +266,7 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
   timelineAppointmentRequire((bool)$session,'mapped_session_missing',$event);
   timelineAppointmentRequire((int)$session['pid']===$pid,'mapped_session_owner_mismatch',$event);
   if($practitioner!=='' && empty($map['source_practitioner']))
-   timelineAppointmentRequire((int)$session['therapist_id']===timelinePractitioner($practitioner),
+   timelineAppointmentRequire((int)$session['therapist_id']===timelinePractitioner($practitioner,$bootstrap,$role),
     'appointment_field_mismatch',$event,['field'=>'practitioner'],'appointment_evidence_conflict');
   timelineAppointmentRequire(substr($session['starts_at'],0,10)===$date,'mapped_date_mismatch',$event,['previous_date'=>substr($session['starts_at'],0,10)]);
   timelineAppointmentRequire(!$status || $session['status']===$status,'appointment_field_mismatch',$event,['field'=>'status']);
@@ -220,11 +285,8 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
      [$pid,$date,$date])->fetchColumn();
   timelineRequire(!$unmapped,'appointment_mapping_review');
   $start=$date.' '.timelineTime($event['time']??'');
-  $staffId=timelinePractitioner($practitioner);
-  $clinics=q('SELECT c.id FROM boghrat_timeline_clinics m JOIN clinics c ON c.id=m.clinic_id WHERE m.account_key=?',
-      [$run['account_key']])->fetchAll(PDO::FETCH_COLUMN);
-  if (!$clinics) $clinics=q('SELECT id FROM clinics WHERE name=?',[$clinicName])->fetchAll(PDO::FETCH_COLUMN);
-  timelineRequire(count($clinics)===1,'clinic_mapping_review');
+  $staffId=timelinePractitioner($practitioner,$bootstrap,$role);
+  $clinicId=timelineClinic($run,$clinicName,$bootstrap);
   $items=$event['service_items']??[];
   $service=count($items)===1?timelineService($items[0]['name']):null;
   $end=timelineAppointmentEnd($event,$start);
@@ -233,7 +295,7 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
   $price=count($prices)===count($items) && !in_array(null,$prices,true)?array_sum($prices):0;
   q("INSERT INTO physio_sessions(episode_id,therapist_id,starts_at,ends_at,room,status,treatment,notes,created_by,clinic_id,service_id,price_snapshot)
      VALUES(?,?,?,?,'',?,'',?,?,?,?,?)",[$episode,$staffId,$start,$end,$status,(string)($event['notes']??''),
-     $run['created_by'],$clinics[0],$service['id']??null,max(0,$price)]);
+     $run['created_by'],$clinicId,$service['id']??null,max(0,$price)]);
   $existing=timelineLastId();
   $session=['id'=>$existing,'episode_id'=>$episode,'starts_at'=>$start];
  }
@@ -241,9 +303,12 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
   timelineAppointmentRequire(!q('SELECT 1 FROM boghrat_appointment_identity WHERE session_id=?',[$existing])->fetchColumn(),'session_already_mapped',$event);
   q('INSERT INTO boghrat_appointment_identity(account_key,pid,appointment_code,record_id,session_id,source_date,source_practitioner,source_practitioner_role) VALUES(?,?,?,?,?,?,?,?)',
     [$run['account_key'],$pid,$code,$recordId,$existing,$date,$practitioner?:null,$role?:null]);
- }elseif($practitioner!=='' && empty($map['source_practitioner'])){
-  q('UPDATE boghrat_appointment_identity SET source_practitioner=?,source_practitioner_role=? WHERE session_id=?',
-    [$practitioner,$role?:null,$existing]);
+ }elseif(($practitioner!=='' && empty($map['source_practitioner'])) ||
+          ($role!=='' && empty($map['source_practitioner_role']))){
+  q("UPDATE boghrat_appointment_identity
+     SET source_practitioner=COALESCE(NULLIF(source_practitioner,''),?),
+         source_practitioner_role=COALESCE(?,source_practitioner_role)
+     WHERE session_id=?",[$practitioner?:null,$role?:null,$existing]);
  }
  return $session;
 }
@@ -713,7 +778,7 @@ function timelineSave(array $input,int $runId): array {
   timelineRequire($route['key']===$identity['source_key'],'patient_identity_conflict');
   }
   if($idMode)timelineRequire(importPatientAutoEnabled(),'auto_register_required');
-  [$recordId,$pid,$existed]=timelinePatient($identity,$run,$route);
+  [$recordId,$pid,$newRecord]=timelinePatient($identity,$run,$route);
   if($idMode)sourceIdBind($run,$target['source_id'],$recordId,$pid);
   $photoCode=timelineProfilePhoto(is_array($input['profile_photo']??null)?$input['profile_photo']:[],$pid,$created);
   if($photoCode!=='')q('INSERT INTO import_events(run_id,code,page_no,row_no) VALUES(?,?,?,?)',[$runId,$photoCode,$identity['page'],$identity['row']]);
@@ -728,10 +793,12 @@ function timelineSave(array $input,int $runId): array {
      q("UPDATE import_checkpoints SET status='incomplete',error_code='finance_review_pending' WHERE id=?",[$entry['id']]);
      if(!(int)$entry['counted']){
       q('UPDATE import_checkpoints SET counted=1 WHERE id=?',[$entry['id']]);
-      q('UPDATE import_runs SET processed=processed+1,duplicates=duplicates+1 WHERE id=?',[$runId]);
+      q('UPDATE import_runs SET processed=processed+1,saved=saved+?,duplicates=duplicates+? WHERE id=?',
+        [$newRecord?1:0,$newRecord?0:1,$runId]);
      }
      $db->commit();
-     return ['ok'=>true,'finance_pending'=>true,'case_ref'=>$case['case_ref'],'diagnostic'=>$case['diagnostic']];
+     return ['ok'=>true,'finance_pending'=>true,'case_ref'=>$case['case_ref'],'diagnostic'=>$case['diagnostic'],
+             'record_id'=>$recordId,'pid'=>$pid,'new_record'=>$newRecord];
     }
     $db->rollBack();
     return ['ok'=>false,'error'=>'finance_review_pending'];
@@ -814,16 +881,19 @@ function timelineSave(array $input,int $runId): array {
        AND c.status='incomplete' AND c.error_code IN ('finance_review_pending',".IMPORT_LEGACY_FINANCE_ERRORS.")",
      [$run['account_key'],$identity['source_key'],$runId]);
   }
-  if($idMode && $diagnostic===null)
-   q("UPDATE import_checkpoints SET status='complete',error_code='' WHERE id=?",[$entry['id']]);
-  if (!(int)$entry['counted']) {
+  // In source-ID mode the checkpoint and counters are finalized only after
+  // the independent Gallery and Documents scans have both been verified.
+  // This leaves an idempotent incomplete checkpoint if the browser/media
+  // phase is interrupted and lets the next run resume only missing media.
+  if (!(int)$entry['counted'] && (!$idMode || $diagnostic!==null)) {
    q('UPDATE import_checkpoints SET counted=1 WHERE id=?',[$entry['id']]);
    q('UPDATE import_runs SET processed=processed+1,saved=saved+?,duplicates=duplicates+? WHERE id=?',
-      [$existed?0:1,$existed?1:0,$runId]);
+      [$newRecord?1:0,$newRecord?0:1,$runId]);
   }
   $db->commit();
-  if($diagnostic!==null)return ['ok'=>true,'finance_pending'=>true,'case_ref'=>$ref,'diagnostic'=>$diagnostic];
-  return ['ok'=>true,'record_id'=>$recordId];
+  if($diagnostic!==null)return ['ok'=>true,'finance_pending'=>true,'case_ref'=>$ref,'diagnostic'=>$diagnostic,
+                                'record_id'=>$recordId,'pid'=>$pid,'new_record'=>$newRecord];
+  return ['ok'=>true,'record_id'=>$recordId,'pid'=>$pid,'new_record'=>$newRecord];
  } catch (Throwable $exception) {
   if ($db->inTransaction()) $db->rollBack();
   foreach ($created as $path) unlink($path);

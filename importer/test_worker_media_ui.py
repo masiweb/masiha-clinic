@@ -148,6 +148,9 @@ def run_media_checks():
         page.set_content(f'<div data-masiha-gallery-root="1"><img style="width:100px;height:100px" src="{png_url}"></div>')
         page.wait_for_function("document.querySelector('img').complete && document.querySelector('img').naturalWidth>0")
         assert worker._loaded_visible_image_bytes(page,png_url)==base64.b64decode(PIXEL)
+        # A non-clickable thumbnail is itself the original Save image as… URL.
+        page.locator('img').evaluate("e=>e.id='thumbnail'")
+        assert worker._gallery_original(page,page.locator('#thumbnail'),png_url)==png_url
         original_fetch=worker._fetch_approved_media
         def unexpected_fetch(*args):
             raise AssertionError("loaded original image must not be downloaded again")
@@ -162,6 +165,22 @@ def run_media_checks():
         assert page not in worker._IMAGE_CAPTURE
         page.unroute(png_url)
         page.unroute("https://app.boghrat.com/synthetic-media-test")
+
+        with (patch.object(worker,'scan_gallery',return_value={'partial':False,'saved':1,'expected':1}) as gallery,
+              patch.object(worker,'scan_documents',return_value={'partial':False,'saved':0,'expected':0}) as documents):
+            scanned=worker.scan_patient_media(page,77,'source-key','https://app.boghrat.com/clinic',pathlib.Path('/tmp'))
+            assert scanned['gallery']['saved']==1
+            gallery.assert_called_once()
+            documents.assert_called_once()
+        with (patch.object(worker,'scan_gallery',return_value={'partial':True,'error':'gallery_count_mismatch'}),
+              patch.object(worker,'scan_documents') as documents):
+            try:
+                worker.scan_patient_media(page,77,'source-key','https://app.boghrat.com/clinic',pathlib.Path('/tmp'))
+            except Stop as exc:
+                assert exc.code=='gallery_scan_incomplete'
+            else:
+                raise AssertionError('partial gallery scan was accepted')
+            documents.assert_not_called()
 
         page.set_content("""<div class="mt-panel"><button onclick="this.dataset.clicked='yes'">person   اطلاعات شخصی</button><button>history سوابق ویزیت و پرداخت</button><p>اطلاعات شخصی نمونه آزمایشی</p></div>""")
         panel=page.locator('.mt-panel')

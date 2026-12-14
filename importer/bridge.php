@@ -278,7 +278,17 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
   if($op==='source_id_live_progress'){
    if(!sourceIdLiveMode($id))throw new RuntimeException('source_id_live_required');
    $stats=q("SELECT COUNT(*) captured,
-     COALESCE(SUM(k.status='complete' AND m.record_id IS NOT NULL AND p.record_id IS NOT NULL),0) completed,
+     COALESCE(SUM(k.status='complete' AND m.record_id IS NOT NULL AND p.record_id IS NOT NULL
+       AND (SELECT g.status FROM import_media_scans g WHERE g.record_id=m.record_id AND g.source_scope='gallery'
+            ORDER BY g.updated_at DESC,g.scope_key DESC LIMIT 1)='complete'
+       AND (SELECT g.saved_count=g.expected_count FROM import_media_scans g
+            WHERE g.record_id=m.record_id AND g.source_scope='gallery'
+            ORDER BY g.updated_at DESC,g.scope_key DESC LIMIT 1)=1
+       AND (SELECT d.status FROM import_media_scans d WHERE d.record_id=m.record_id AND d.source_scope='documents'
+            ORDER BY d.updated_at DESC,d.scope_key DESC LIMIT 1)='complete'
+       AND (SELECT d.saved_count=d.expected_count FROM import_media_scans d
+            WHERE d.record_id=m.record_id AND d.source_scope='documents'
+            ORDER BY d.updated_at DESC,d.scope_key DESC LIMIT 1)=1),0) completed,
      COALESCE(SUM(k.status='incomplete'),0) held,
      COALESCE(SUM(k.status IS NULL OR k.status='pending'),0) pending
      FROM boghrat_source_id_live_targets l JOIN boghrat_source_id_targets t ON t.run_id=l.run_id AND t.ordinal=l.ordinal
@@ -324,9 +334,17 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
      LEFT JOIN boghrat_timeline_patients p ON p.record_id=m.record_id AND p.pid=m.pid
      WHERE m.account_key=? AND m.boghrat_patient_id=?',[$r['account_key'],$sourceId])->fetch();
     $finance=$mapping?q('SELECT status FROM import_finance_reviews WHERE account_key=? AND record_id=?',[$r['account_key'],$mapping['record_id']])->fetchColumn():false;
-    // A previous ID-based complete checkpoint and a native chart are required
-    // to skip a chart from another run. A pending review never qualifies.
-    if(!$entry && $mapping && $mapping['native_verified'] && (!$finance||$finance==='resolved')){
+    $mediaComplete=$mapping && (int)$mapping['record_id']>0 && sourceIdMediaScansComplete((int)$mapping['record_id']);
+    // A complete clinical checkpoint is not complete for this importer until
+    // both the Gallery and Documents areas have been scanned and verified.
+    if($entry && $entry['status']==='complete' && $mapping && $mapping['native_verified'] && !$mediaComplete){
+     q("UPDATE import_checkpoints SET status='incomplete',error_code='media_scan_pending'
+        WHERE run_id=? AND source_key=? AND status='complete'",[$id,$key]);
+     $entry['status']='incomplete';$entry['error_code']='media_scan_pending';
+    }
+    // A previous ID-based checkpoint may be skipped only when both independent
+    // media scans were also completed for the same native patient record.
+    if(!$entry && $mapping && $mapping['native_verified'] && $mediaComplete && (!$finance||$finance==='resolved')){
      $prior=q("SELECT k.status FROM import_checkpoints k JOIN import_runs rr ON rr.id=k.run_id
        JOIN boghrat_source_id_runs sr ON sr.run_id=rr.id WHERE rr.account_key=? AND k.source_key=? AND k.run_id<>?
        ORDER BY k.run_id DESC LIMIT 1",[$r['account_key'],$key,$id])->fetchColumn();
@@ -338,7 +356,8 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
     }
     $targets[]=['ordinal'=>$ordinal,'source_id'=>$sourceId,'source_key'=>$key,'index'=>$row,
       'status'=>$entry['status']??null,'error_code'=>$entry['error_code']??null,
-      'record_id'=>$mapping['record_id']??null,'native_verified'=>$mapping['native_verified']??null,'finance_status'=>$finance?:null];
+      'record_id'=>$mapping['record_id']??null,'native_verified'=>$mapping['native_verified']??null,
+      'finance_status'=>$finance?:null,'media_complete'=>(bool)$mediaComplete];
    }
    q('UPDATE import_runs SET page_no=?,row_no=0 WHERE id=?',[$page,$id]);
    $db->commit();response(['ok'=>true,'targets'=>$targets,'captured'=>$used]);
@@ -655,6 +674,7 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    WHERE queued.run_id=? AND queued.status IN ('incomplete','pending') ORDER BY queued.id",[$id])->fetchAll()]);
  }
  if(in_array($op,['checkpoint_begin','checkpoint_finish'],true)){
+  if($op==='checkpoint_finish')require_once __DIR__.'/source_id_native.php';
   $key=(string)($in['source_key']??'');
   if(!preg_match('/^[0-9a-f]{64}$/D',$key))throw new RuntimeException('key');
   $page=max(1,(int)$in['page']);$row=max(0,(int)$in['row']);$revisit=!empty($in['revisit']);
@@ -682,6 +702,12 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    if(!$revisit){
     q('UPDATE import_checkpoints SET page_no=?,row_no=? WHERE id=?',[$page,$row,$entry['id']]);
     q('UPDATE import_runs SET page_no=?,row_no=? WHERE id=?',[$page,$row+1,$id]);
+   }
+   if($error==='' && sourceIdMode($id) && array_key_exists('new_record',$in) && !(int)$entry['counted']){
+    $newRecord=!empty($in['new_record']);
+    q('UPDATE import_checkpoints SET counted=1 WHERE id=?',[$entry['id']]);
+    q('UPDATE import_runs SET processed=processed+1,saved=saved+?,duplicates=duplicates+? WHERE id=?',
+      [$newRecord?1:0,$newRecord?0:1,$id]);
    }
   }
   $db->commit();response(['ok'=>true]);

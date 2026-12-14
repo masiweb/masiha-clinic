@@ -86,7 +86,7 @@ def fixture(n, ambiguous=False, invalid=False, first_duration=""):
     <script>
     const closed=[];let appointmentClicks=0;let downloads=0;
     function setMenu(open){{more.setAttribute('aria-expanded',open);menu.hidden=!open}}
-    function openFile(){{if(closed.at(-1)!=='profile')throw Error('profile still open');setMenu(false);ehr.hidden=false}}
+    function openFile(){{if(!profile.hidden)throw Error('profile still open');setMenu(false);ehr.hidden=false}}
     function allFilter(e){{e.setAttribute('aria-checked','true');setTimeout(()=>{{busy.style.display='none';cards.hidden=false}},650)}}
     function file(mime,data,name){{
      downloads++;
