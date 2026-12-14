@@ -10,16 +10,36 @@ cd masiha-clinic
 sudo bash setup.sh clinic.example.com
 ```
 
-The installer refuses an existing configuration or database. It generates target-local credentials, installs the schema, Playwright, shared display and ID-only timer. The importer is granted write access to the private importer and patient-photo directories while retaining ProtectSystem=strict. No import starts without a manager's request.
+The installer refuses an existing configuration or database. It generates target-local credentials, installs the complete ordered schema, report exporter, Playwright and Chromium, Xvfb, x11vnc, noVNC, Websockify, importer and SMS timers, authenticated Nginx gateway and backup job. The account-scoped Chromium supervisor starts automatically, switches profiles when the configured account changes, and retains private profiles across reboot. The importer has explicit writable private importer, document and patient-photo directories while retaining ProtectSystem=strict. No import starts without a manager's request. The importer timer checks for queued work every 10 seconds after inactivity; deliberate security blocks remain blocked.
 
 For an IP-only test host use `sudo bash setup.sh SERVER_IP --ip-only`. The browser gateway requires HTTPS.
 
 1. Read the initial administrator credentials locally from `/etc/masiha-clinic/install.json`; never commit them.
 2. Sign in over HTTPS and open /imports. Configure the actual account and exact clinic name, next case number, and enable automatic patient registration. Set a positive total limit or zero for unlimited; the initial default is 300. Hourly and disk limits still apply.
-3. Run `sudo systemctl start masiha-manual-browser.service` after configuring the account. The browser button opens a new tab and connects automatically. Complete the source login manually.
+3. The browser starts automatically. After configuring the account, allow the supervisor to switch profiles; the browser button opens a new tab and connects automatically. Navigate to the official Boghrat login page and complete source login if needed. No manual systemd setup is required.
 4. Start from page 1 / row 1. A new run scans the list from the beginning and skips previously verified records. Resume preserves the prior run. Reset imported data is a separate administrator-confirmed operation; it requires a stopped worker, verifies ownership, and creates private backups before deleting. It refuses ambiguous/manual/legacy records. Backup files remain private under `/var/lib/masiha-clinic/import-reset-backups`.
 5. The dashboard polls progress, media and financial reviews. Missing profile photos are not errors; photo download or storage failures are recorded separately.
 6. Keep VNC/CDP/Websockify loopback-only. Do not expose 5900, 6080 or 9222 publicly. The HTTPS gateway enforces an administrator session and same-origin WebSocket checks.
+
+## Verify or repair a compatible installation
+
+Run the installed checks:
+
+```bash
+sudo bash /var/www/masiha-clinic/deploy/check-install.sh https://clinic.example.com
+```
+
+For the matching application/schema already installed, obtain a separate clean checkout of this release and run:
+
+```bash
+sudo bash deploy/repair-runtime.sh https://clinic.example.com
+```
+
+The repair compares application code and all ordered SQL files before replacing runtime assets. It preserves configuration, certificates, clinical storage, database content, and importer timer state. It creates a private infrastructure snapshot and will not mark the release repaired until checks succeed. A partial failure requires investigation before resuming the importer. This is not a general in-place database upgrade.
+
+The runtime checks include actual loopback listeners and CDP, RFB and WebSocket handshakes, Playwright attachment, PHP/DB access, writable data directories, PDF/XLSX Python imports, noVNC assets and unauthenticated HTTPS gateway rejection. They do not authenticate to Boghrat or transfer patients. HTTP-only staging cannot exercise the browser gateway until TLS is enabled.
+
+Security: ports 5900, 6080 and 9222 have no public listeners; their access boundary is the dedicated trusted host plus the HTTPS administrator gateway. Do not share the machine with untrusted local users. The Playwright-compatible Chromium runs without its internal sandbox, as the non-root service account with systemd filesystem restrictions; treat the viewer as administrator-only and visit trusted source pages. Do not forward the loopback ports externally.
 
 ## Boundaries
 

@@ -8,9 +8,14 @@ for unit in nginx mariadb php8.3-fpm cron masiha-browser-display.service masiha-
   echo "PASS: $unit active and enabled"
 done
 for unit in masiha-importer.timer masiha-sms-worker.timer; do
-  systemctl is-active --quiet "$unit"
-  systemctl is-enabled --quiet "$unit"
-  echo "PASS: $unit active and enabled"
+  systemctl cat "$unit" >/dev/null
+  if systemctl is-active --quiet "$unit" && systemctl is-enabled --quiet "$unit"; then
+    echo "PASS: $unit active and enabled"
+  elif [[ ${MASIHA_ALLOW_PAUSED_TIMERS:-0} == 1 ]]; then
+    echo "NOTE: $unit installed but intentionally not active/enabled"
+  else
+    echo "FAIL: $unit is not active and enabled" >&2; exit 1
+  fi
 done
 for file in /usr/share/novnc/core/rfb.js "$ROOT/deploy/masiha-import-browser.conf" /usr/local/sbin/masiha-backup /etc/cron.d/masiha-clinic; do
   test -s "$file"

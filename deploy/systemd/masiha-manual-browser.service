@@ -14,6 +14,8 @@ Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers
 Environment=HOME=/var/lib/masiha-clinic/importer/chrome-home
 Environment=XDG_CONFIG_HOME=/var/lib/masiha-clinic/importer/chrome-config
 Environment=XDG_CACHE_HOME=/var/lib/masiha-clinic/importer/chrome-cache
+Environment=XDG_RUNTIME_DIR=/var/lib/masiha-clinic/importer/chrome-tmp
+Environment=TMPDIR=/var/lib/masiha-clinic/importer/chrome-tmp
 ExecStart=/opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/deploy/browser-supervisor.py
 Restart=always
 RestartSec=3
@@ -22,7 +24,7 @@ UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/masiha-clinic/importer
+ReadWritePaths=/var/lib/masiha-clinic/importer /tmp
 
 [Install]
 WantedBy=multi-user.target

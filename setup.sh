@@ -88,6 +88,9 @@ for dir in app public deploy importer; do
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
+# Runtime application code must not remain writable by the checkout owner.
+chown -R root:root "$APP"
+chmod -R go-w "$APP"
 release_commit=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
 if [[ $release_commit =~ ^[0-9a-f]{40}$ ]]; then
   printf '{"commit":"%s"}\n' "$release_commit" > "$APP/deploy/release.json"

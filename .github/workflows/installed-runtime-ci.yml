@@ -1,0 +1,39 @@
+name: Installed runtime smoke test
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fresh-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate shell and schema sources
+        run: |
+          find deploy -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          bash -n setup.sh
+          python3 tests/live_release.py
+      - name: Install using the actual release installer on a disposable VM
+        run: sudo env MASIHA_SKIP_SOURCE_PREFLIGHT=1 bash setup.sh 127.0.0.1 --ip-only
+      - name: Check service and runtime health
+        run: sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
+      - name: Reject a second fresh initialization
+        run: |
+          if sudo bash setup.sh 127.0.0.1 --ip-only; then
+            echo "Fresh installer accepted an existing database"
+            exit 1
+          fi
+      - name: Service restart smoke test
+        run: |
+          sudo systemctl restart masiha-browser-display.service masiha-manual-browser.service masiha-browser-vnc.service masiha-browser-web.service
+          sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
+      - name: Bounded service diagnostics on failure
+        if: failure()
+        run: |
+          sudo systemctl --failed --no-pager
+          sudo journalctl -u masiha-browser-display -u masiha-manual-browser -u masiha-browser-vnc -u masiha-browser-web -n 80 --no-pager
