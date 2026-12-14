@@ -138,7 +138,10 @@ def run_fixed(w,page,c,storage,r):
                             err=w.ReadinessTimeout('source_id_record',n,index);err.retry_exhausted=True;raise err from exc
                         stage=re.sub(r'[^a-z0-9_]','_',exc.stage.lower())[:60]
                         code='readiness_timeout_'+stage
-                        bridge_ok(w,'source_id_hold',ordinal=ordinal,source_id=identifier,error_code=code)
+                        detail=getattr(exc,'detail',None)
+                        detail=dict(detail) if isinstance(detail,dict) else {}
+                        detail.update({'stage':stage,'attempt':attempt+1})
+                        bridge_ok(w,'source_id_hold',ordinal=ordinal,source_id=identifier,error_code=code,detail=detail)
                         print('Source ID review: ordinal=%d code=%s'%(ordinal,code),flush=True)
                         if not w._open_reception(page,c,allow_login_redirect=True):raise w.Stop('session_expired','blocked')
                         if list_page(w,page,n,need,expected)!=page_ids:raise w.Stop('source_id_list_changed','blocked')
@@ -248,7 +251,10 @@ def live_record(w,page,c,storage,r,n,ids,target):
                 exc.retry_exhausted=True
                 raise exc
             code='readiness_timeout_'+re.sub(r'[^a-z0-9_]','_',stage.lower())[:60]
-            bridge_ok(w,'source_id_hold',**loc,error_code=code,detail={'stage':stage,'attempt':attempt+1})
+            detail=getattr(exc,'detail',None)
+            detail=dict(detail) if isinstance(detail,dict) else {}
+            detail.update({'stage':stage,'attempt':attempt+1})
+            bridge_ok(w,'source_id_hold',**loc,error_code=code,detail=detail)
             print('Source ID review: ordinal=%d code=%s'%(ordinal,code),flush=True)
             recover()
             return True

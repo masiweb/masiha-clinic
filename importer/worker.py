@@ -164,7 +164,8 @@ def _profile_tab(p,label,icon,*,accept=None,deadline=None):
  tab=exact.first
  deadline.call(tab.wait_for,state='visible')
  if exact.count()!=1:raise Stop('profile_tab_ambiguous')
- active=any(deadline.call(tab.get_attribute,attr)=='true' for attr in ('aria-selected','aria-pressed'))
+ active=(any(deadline.call(tab.get_attribute,attr)=='true' for attr in ('aria-selected','aria-pressed'))
+         or deadline.call(tab.evaluate, "e=>!!e.closest('.tabBtnCont.selected,[aria-selected=\"true\"],[aria-pressed=\"true\"]')") )
  before=deadline.call(p.inner_text)
  if not active:deadline.call(tab.click)
  if accept is None:
@@ -364,6 +365,34 @@ def _verify_profile_header(header,row_name):
  if not _profile_name_matches(header['name'],row_name):
   raise _name_failure('profile_name_conflict','personal_tab','row_profile_disagreement')
 
+def _personal_tab_diagnostic(p,row_name):
+ detail={'stage':'personal_tab','reason':'diagnostic_unavailable'}
+ try:
+  if p.count()!=1:return {'stage':'personal_tab','reason':'profile_panel_missing','panel_count':p.count()}
+  detail['panel_visible']=bool(p.is_visible())
+  tab=p.get_by_role('button',name=re.compile(r'^\s*(?:person\s*)?اطلاعات\s*شخصی\s*$'))
+  detail['tab_count']=tab.count()
+  if detail['tab_count']==1:
+   detail['tab_active']=bool(tab.first.evaluate("e=>!!e.closest('.tabBtnCont.selected,[aria-selected=\"true\"],[aria-pressed=\"true\"]')") )
+  header=_profile_header(p)
+  detail['header_status']=header.get('status','unknown')
+  detail['header_matches']=(_profile_name_matches(header.get('name',''),row_name) if header.get('status')=='present' else None)
+  text=p.inner_text()
+  detail['busy']=bool(_busy(p))
+  detail['placeholder']=bool(_PLACEHOLDER.search(text))
+  detail['section_chars']=len(_section_content(p,exclude_controls=True))
+  if detail['tab_count']!=1:detail['reason']='tab_not_found'
+  elif detail['busy']:detail['reason']='busy'
+  elif detail['placeholder']:detail['reason']='placeholder'
+  elif detail['header_status'] not in ('present','legacy'):detail['reason']='header_'+str(detail['header_status'])
+  elif detail['header_matches'] is False:detail['reason']='header_name_mismatch'
+  elif detail['section_chars']==0:detail['reason']='section_empty'
+  else:detail['reason']='content_not_stable'
+ except Exception:
+  pass
+ return detail
+
+
 def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,row=None):
  identity=_profile_identity(cells)
  if _profile_identity(_row_cells(page,index))!=identity:raise Stop('list_changed_resume_review')
@@ -387,7 +416,8 @@ def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,ro
     last=None
     return False
    deadline.name_error=None
-   current=(header['name'],text)
+   content=_section_content(p,exclude_controls=True)
+   current=(header['name'],content)
    if current!=last:
     last=current;since=time.monotonic()
     return False
@@ -395,16 +425,18 @@ def _read_profile_tabs(page,index,cells,open_history=True,complete_menu=False,ro
   else:
    deadline.name_error=None
    last=None
+  content=_section_content(p,exclude_controls=True)
   profile=extract_profile(text)
-  return bool((complete_menu and (profile['national_id'] or profile['mobile']))
-              or _section_content(p,exclude_controls=True))
+  return bool((complete_menu and (profile['national_id'] or profile['mobile'])) or content)
  try:
   personal=_profile_tab(p,'اطلاعات شخصی','person',accept=personal_ready,deadline=deadline)
- except ReadinessTimeout:
+ except ReadinessTimeout as exc:
   # The generic placeholder gate can prevent the acceptance probe from
   # running at all. Once the personal tab was opened, diagnose its header.
   if p.count()==1 and p.is_visible():
    _verify_profile_header(_profile_header(p),row_name)
+  exc.detail=_personal_tab_diagnostic(p,row_name)
+  print('Personal tab readiness diagnostic: '+json.dumps(exc.detail,ensure_ascii=False,sort_keys=True),flush=True)
   raise
  if 'اطلاعات شخصی' not in personal:raise Stop('content_not_ready')
  profile=extract_profile(personal)
@@ -895,26 +927,59 @@ def _click_visible_tab(page,pattern,code):
   candidates.click(timeout=5000)
   page.wait_for_timeout(350)
 
-def _mark_gallery_root(page):
- meta=page.evaluate(r'''() => {
+def _mark_gallery_root(page,expected_count=None):
+ meta=page.evaluate(r'''args=>{
+  const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
+  const clear=()=>{
+   document.querySelectorAll('[data-masiha-gallery-root="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-root'));
+   document.querySelectorAll('[data-masiha-gallery-scroll="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-scroll'));
+  };
+  const mark=(root,selected,expected,layout)=>{
+   clear();
+   root.setAttribute('data-masiha-gallery-root','1');
+   const nodes=[root,...root.querySelectorAll('*')];
+   const sc=nodes.filter(e=>e.scrollHeight>e.clientHeight+25&&e.clientHeight>50)
+    .sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0]||root;
+   sc.setAttribute('data-masiha-gallery-scroll','1');
+   return {images:selected.length,expected:expected==null?selected.length:expected,
+    width:Math.round(root.getBoundingClientRect().width),scrollHeight:sc.scrollHeight,
+    clientHeight:sc.clientHeight,layout};
+  };
+
+  // Current EHR layout: original files are rendered as blob-backed images in
+  // .ehr-document-card .imgCont. AI/action icons live elsewhere in each card
+  // and must never be counted as patient photographs.
+  const modern=[...document.querySelectorAll('.view-ehr-documents')].filter(visible);
+  if(modern.length===1){
+   const root=modern[0];
+   const cards=[...root.querySelectorAll('.ehr-document-card')].filter(visible);
+   if(cards.length){
+    const photos=[...root.querySelectorAll('.ehr-document-card .imgCont img')].filter(img=>{
+     const r=img.getBoundingClientRect();
+     return r.width>0&&r.height>0&&visible(img)&&!img.closest('.medicalDescribeBtnCont')&&!img.classList.contains('no-viewer');
+    });
+    const expected=args.expected_count==null?Math.max(photos.length,cards.length):args.expected_count;
+    return mark(root,photos,expected,'ehr-document-card');
+   }
+  }
+
+  // Legacy layout: a narrow right-side gallery strip beside the EHR panel.
   const norm=s=>(s||'').replace(/[\s‌:：]/g,'');
   const heads=[...document.querySelectorAll('button,[role="tab"],md-tab-item,span,div')].filter(e=>norm(e.innerText||e.textContent).includes('عکسها'));
   let best=null,bestScore=-1,expected=0;
-  for(const h of heads){let p=h;for(let depth=0;depth<10&&p;depth++,p=p.parentElement){
-   const r=p.getBoundingClientRect();const imgs=[...p.querySelectorAll('img')].filter(i=>{const x=i.getBoundingClientRect();return x.width>0&&x.height>0;});
+  for(const h of heads){let p=h;for(let depth=0;depth<10&&p;p=p.parentElement,depth++){
+   const r=p.getBoundingClientRect();const imgs=[...p.querySelectorAll('img')].filter(visible);
    if(imgs.length&&r.width>=120&&r.width<=520&&r.right>=window.innerWidth*.55){
-    const box=h.parentElement||h;const digitMap={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};const labels=[...box.querySelectorAll('span,small,strong,b,div')].map(e=>(e.innerText||e.textContent||'').trim()).filter(t=>/^[0-9۰-۹٠-٩]+$/.test(t));const badge=labels.map(t=>Number(t.replace(/[۰-۹٠-٩]/g,c=>digitMap[c]||c))).find(n=>Number.isFinite(n)&&n>0);
+    const box=h.parentElement||h;const digitMap={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};
+    const labels=[...box.querySelectorAll('span,small,strong,b,div')].map(e=>(e.innerText||e.textContent||'').trim()).filter(t=>/^[0-9۰-۹٠-٩]+$/.test(t));
+    const badge=labels.map(t=>Number(t.replace(/[۰-۹٠-٩]/g,c=>digitMap[c]||c))).find(n=>Number.isFinite(n)&&n>0);
     const score=imgs.length*100-depth;if(score>bestScore){best=p;bestScore=score;expected=badge||imgs.length;}
    }
   }}
   if(!best)return null;
-  document.querySelectorAll('[data-masiha-gallery-root="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-root'));
-  document.querySelectorAll('[data-masiha-gallery-scroll="1"]').forEach(e=>e.removeAttribute('data-masiha-gallery-scroll'));
-  best.setAttribute('data-masiha-gallery-root','1');
-  const nodes=[best,...best.querySelectorAll('*')];const sc=nodes.filter(e=>e.scrollHeight>e.clientHeight+25&&e.clientHeight>50).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0]||best;
-  sc.setAttribute('data-masiha-gallery-scroll','1');
-  return {images:best.querySelectorAll('img').length,expected,width:Math.round(best.getBoundingClientRect().width),scrollHeight:sc.scrollHeight,clientHeight:sc.clientHeight};
-}''')
+  const selected=[...best.querySelectorAll('img')].filter(visible);
+  return mark(best,selected,expected||selected.length,'legacy');
+}''',{'expected_count':expected_count})
  if not meta:raise Stop('gallery_panel_not_found')
  root=page.locator('[data-masiha-gallery-root="1"]')
  if root.count()!=1:raise Stop('gallery_panel_ambiguous')
@@ -922,7 +987,7 @@ def _mark_gallery_root(page):
  if scroller.count()==1:
   stable=0;last_count=-1
   for _ in range(40):
-   stats=scroller.evaluate('''el=>{const before=el.scrollTop;el.scrollTop=Math.min(el.scrollHeight,before+Math.max(120,el.clientHeight*.8));return {top:el.scrollTop,height:el.scrollHeight,client:el.clientHeight};}''')
+   stats=scroller.evaluate('''el=>{el.scrollTop=Math.min(el.scrollHeight,el.scrollTop+Math.max(120,el.clientHeight*.8));return {top:el.scrollTop,height:el.scrollHeight,client:el.clientHeight};}''')
    page.wait_for_timeout(150)
    count=root.locator('img').count()
    if count==last_count and stats['top']+stats['client']>=stats['height']-4:stable+=1
@@ -931,11 +996,25 @@ def _mark_gallery_root(page):
    if stable>=3:break
   scroller.evaluate('(el)=>{el.scrollTop=0}')
   page.wait_for_timeout(200)
- images=root.locator('img').evaluate_all(r'''es=>es.map((img,i)=>{
-  const r=img.getBoundingClientRect();let p=img,date='';
-  for(let d=0;d<6&&p&&p!==img.closest('[data-masiha-gallery-root]');d++,p=p.parentElement){const t=(p.innerText||p.textContent||'').replace(/\s+/g,' ');const m=t.match(/[0-9۰-۹٠-٩]{4}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}/);if(m){date=m[0];break;}}
-  return {index:i,src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
- }).filter(x=>x.boxW>0&&x.boxH>0)''')
+ if meta.get('layout')=='ehr-document-card':
+  images=root.locator('img').evaluate_all(r'''es=>{
+   const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
+   return es.filter(img=>img.matches('.ehr-document-card .imgCont img')&&!img.closest('.medicalDescribeBtnCont')&&!img.classList.contains('no-viewer')&&visible(img)).map(img=>{
+    const r=img.getBoundingClientRect();let p=img,date='';
+    for(let d=0;d<6&&p&&p!==img.closest('[data-masiha-gallery-root]');d++,p=p.parentElement){
+     const t=(p.innerText||p.textContent||'').replace(/\s+/g,' ');
+     const m=t.match(/[0-9۰-۹٠-٩]{4}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}/);
+     if(m){date=m[0];break;}
+    }
+    return {index:es.indexOf(img),src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
+   });
+  }''')
+ else:
+  images=root.locator('img').evaluate_all(r'''es=>es.map((img,i)=>{
+   const r=img.getBoundingClientRect();let p=img,date='';
+   for(let d=0;d<6&&p&&p!==img.closest('[data-masiha-gallery-root]');d++,p=p.parentElement){const t=(p.innerText||p.textContent||'').replace(/\s+/g,' ');const m=t.match(/[0-9۰-۹٠-٩]{4}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}/);if(m){date=m[0];break;}}
+   return {index:i,src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
+  }).filter(x=>x.boxW>0&&x.boxH>0)''')
  return meta,images,root
 
 def _gallery_original(page,thumb,thumbnail_url,root_marker='data-masiha-gallery-root'):
@@ -949,6 +1028,12 @@ def _gallery_original(page,thumb,thumbnail_url,root_marker='data-masiha-gallery-
  if link and link!=thumbnail_url:
   thumb.evaluate("img=>img.closest('a').setAttribute('data-masiha-gallery-original','1')")
   return link
+ loaded_blob=thumb.evaluate("""(img,url)=>{
+  const src=img.currentSrc||img.src||'';
+  return img.complete&&img.naturalWidth>0&&src===url&&
+   (src.startsWith('blob:https://app.boghrat.com/')||src.startsWith('data:image/'));
+ }""",thumbnail_url)
+ if loaded_blob:return thumbnail_url
  action=thumb.evaluate("""img=>!!img.closest('button,[role="button"],[ng-click],[data-ng-click],[onclick]')""")
  if not action:
   # Boghrat's thumbnail is itself the original downloadable image in this
@@ -1201,7 +1286,7 @@ def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,stor
  return result
 
 def _recoverable_media_error(exc):
- return exc.status=='error' and exc.code in {'unsupported_image_signature','media_html_response','media_xml_response','media_empty_response','media_file_too_large','media_download_failed','media_http_error','unapproved_media_origin','invalid_media_url','gallery_image_source_missing','visit_image_source_missing','media_archive_write_failed','media_attach_failed','document_source_missing','media_not_visible','media_svg_placeholder','media_access_denied','media_link_expired','media_signature_mismatch','media_not_found','media_rate_limited'}
+ return exc.status=='error' and exc.code in {'unsupported_image_signature','media_html_response','media_xml_response','media_empty_response','media_file_too_large','media_download_failed','media_http_error','unapproved_media_origin','invalid_media_url','gallery_image_source_missing','gallery_image_not_ready','visit_image_source_missing','media_archive_write_failed','media_attach_failed','document_source_missing','media_not_visible','media_svg_placeholder','media_access_denied','media_link_expired','media_signature_mismatch','media_not_found','media_rate_limited'}
 
 def scan_gallery(page,record_id,record_source_key,source_url,storage):
  photo_count=_ehr_filter_count(page,'عکس ها')
@@ -1211,11 +1296,11 @@ def scan_gallery(page,record_id,record_source_key,source_url,storage):
  if photo_count==0:
   _mark_scan(record_id,'gallery','gallery',None,0,0,0,'complete','')
   return {'skipped':False,'saved':0,'expected':0,'empty':True}
- try:meta,images,root=_mark_gallery_root(page)
+ try:meta,images,root=_mark_gallery_root(page,photo_count)
  except Stop as exc:
   if exc.code!='gallery_panel_not_found':raise
   _click_visible_tab(page,r'عکس[\s‌]*ها','gallery_tab_missing')
-  meta,images,root=_mark_gallery_root(page)
+  meta,images,root=_mark_gallery_root(page,photo_count)
  expected=int(meta.get('expected') or len(images))
  if expected<0 or expected>10000:raise Stop('gallery_count_invalid')
  if photo_count is not None and photo_count!=expected:
@@ -1232,15 +1317,23 @@ def scan_gallery(page,record_id,record_source_key,source_url,storage):
    thumb=root.locator('img').nth(int(item['index']))
    try:
     thumb.scroll_into_view_if_needed(timeout=5000)
-    url=''
-    for _ in range(10):
-     url=thumb.evaluate("el=>el.currentSrc||el.getAttribute('src')||''")
-     if url and thumb.evaluate("el=>el.complete&&el.naturalWidth>0"):break
-     page.wait_for_timeout(300)
-    url=url or raw
-   except Exception:url=raw
+    url='';ready=False
+    for _ in range(50):
+     state=thumb.evaluate("""el=>({url:el.currentSrc||el.getAttribute('src')||'',complete:el.complete,width:el.naturalWidth||0,height:el.naturalHeight||0})""")
+     url=state.get('url') or raw
+     if url and state.get('complete') and state.get('width',0)>0 and state.get('height',0)>0:
+      ready=True
+      break
+     page.wait_for_timeout(200)
+   except Exception as exc:
+    if browser_fault_kind(exc)!='ui_wait':raise
+    url=raw;ready=False
    if not url:
     failures.append('gallery_image_source_missing');continue
+   if not ready:
+    failures.append('gallery_image_not_ready')
+    print(f"Media file not ready: gallery item {int(item['index'])+1}",flush=True)
+    continue
    date=normalize_jalali_date(item.get('date',''))
    try:
     require_running()
@@ -1476,7 +1569,12 @@ def _close_timeline_form(page,deadline):
  if reader.count()!=1:raise Stop('timeline_form_popup_ambiguous','blocked')
  _assert_recovery_reader(reader,deadline)
  close=reader.locator('.raven-sidebar-close:visible')
- if close.count()!=1:raise Stop('timeline_form_close_unconfirmed','blocked')
+ if close.count()!=1:
+  raise Stop('timeline_form_close_unconfirmed','blocked',{
+   'stage':'record_recovery','reason':'close_control_count',
+   'visible_close_count':close.count(),
+   'all_close_count':reader.locator('.raven-sidebar-close').count(),
+   'visible_form_count':reader.locator('form-fill:visible').count()})
  deadline.call(close.click)
  deadline.call(reader.wait_for,state='hidden')
  return True

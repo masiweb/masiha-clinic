@@ -38,6 +38,51 @@ def run_media_checks():
         assert root.count() == 1
         assert images[0]["date"] == "1405/09/01", images[0]
 
+        # New EHR layout: photo blobs live in .imgCont, while AI icons are
+        # separate card images and must never enter the gallery scan.
+        page.set_content(f"""
+          <div class="view-ehr-documents" style="width:1200px;height:400px;overflow:auto">
+            <div class="ehrFilterCont">
+              <md-checkbox style="display:block;width:180px;height:26px">
+                <div class="_md-label"><span>عکس ها</span><b>2</b></div>
+              </md-checkbox>
+            </div>
+            <ul class="patientImages">
+              <li class="ehr-document-card">
+                <div class="imgCont"><img class="absCenter" style="width:320px;height:180px" src="data:image/png;base64,{PIXEL}"></div>
+                <div class="medicalDescribeBtnCont" role="button"><img class="no-viewer" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E"></div>
+                <span>1405/09/01</span>
+              </li>
+              <li class="ehr-document-card">
+                <div class="imgCont"><img class="absCenter" style="width:320px;height:180px" src="data:image/png;base64,{PIXEL}"></div>
+                <div class="medicalDescribeBtnCont" role="button"><img class="no-viewer" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E"></div>
+                <span>1405/09/02</span>
+              </li>
+            </ul>
+          </div>
+        """)
+        modern_meta, modern_images, modern_root = _mark_gallery_root(page, 2)
+        assert modern_meta["layout"] == "ehr-document-card", modern_meta
+        assert modern_meta["expected"] == 2 and len(modern_images) == 2
+        assert [x["index"] for x in modern_images] == [0, 2], modern_images
+        assert modern_root.count() == 1
+
+        # Exercise the complete scanner against the redesigned DOM without
+        # touching the bridge, archive, or patient database.
+        saved_urls = []
+        scan_marks = []
+        with (
+            patch.object(worker, "_ehr_filter_count", return_value=2),
+            patch.object(worker, "_media_scan_done", return_value=False),
+            patch.object(worker, "require_running"),
+            patch.object(worker, "_save_visible_image", side_effect=lambda _page, url, *_a, **_k: saved_urls.append(url)),
+            patch.object(worker, "_mark_scan", side_effect=lambda *args: scan_marks.append(args)),
+        ):
+            scanned = worker.scan_gallery(page, 77, "synthetic-source", "https://app.boghrat.com/clinic", pathlib.Path("/tmp"))
+        assert scanned["saved"] == 2 and scanned["expected"] == 2, scanned
+        assert len(saved_urls) == 2 and all(url.startswith("data:image/png;base64,") for url in saved_urls)
+        assert len(scan_marks) == 1 and scan_marks[0][7] == "complete", scan_marks
+
         page.set_content('''
           <div class="ehrFilterCont">
             <md-checkbox style="display:block;width:180px;height:26px">
@@ -135,6 +180,10 @@ def run_media_checks():
         assert data==base64.b64decode(PIXEL) and len(identity)==64 and name==''
         blob=page.evaluate("(encoded)=>{const a=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));const u=URL.createObjectURL(new Blob([a],{type:'image/png'}));document.querySelector('img').src=u;return u;}",PIXEL)
         page.wait_for_function("document.querySelector('img').complete")
+        # A clickable card can still expose the original as a loaded Boghrat
+        # blob; use the verified image instead of requiring a second viewer.
+        page.locator('img').evaluate("e=>e.parentElement.setAttribute('ng-click','openImage()')")
+        assert worker._gallery_original(page,page.locator('img'),blob)==blob
         assert worker._visible_media_bytes(page,blob,page.url)[0]==data
         try:
             worker._visible_media_bytes(page,raw,page.url)
@@ -186,6 +235,30 @@ def run_media_checks():
         panel=page.locator('.mt-panel')
         assert 'اطلاعات شخصی' in worker._profile_tab(panel,'اطلاعات شخصی','person')
         assert panel.locator('button').first.get_attribute('data-clicked')=='yes'
+
+        # Boghrat marks an active tab on its parent container, not on the
+        # nested button's aria-selected/aria-pressed attributes.
+        page.set_content("""<div class="mt-panel">
+          <div class="tabBtnCont selected"><button onclick="this.dataset.clicked='yes'">person اطلاعات شخصی</button></div>
+          <div class="mt-panel-inside"><h3>اطلاعات شخصی</h3><p>محتوای نمونه</p></div>
+        </div>""")
+        panel=page.locator('.mt-panel')
+        assert 'اطلاعات شخصی' in worker._profile_tab(panel,'اطلاعات شخصی','person')
+        assert panel.locator('button').first.get_attribute('data-clicked') is None
+
+        # A missing form close control remains a safe hold with a non-PII reason.
+        page.set_content("""<div class="raven-sidebar show" style="display:block">
+          <div class="raven-sidebarContent"><form-fill><h3>فرم مشاهده‌ای تست</h3></form-fill></div>
+        </div>""")
+        try:
+            worker._close_timeline_form(page,worker.Readiness('timeline_form_close'))
+        except Stop as exc:
+            assert exc.code=='timeline_form_close_unconfirmed'
+            assert exc.detail=={'stage':'record_recovery','reason':'close_control_count',
+                                'visible_close_count':0,'all_close_count':0,'visible_form_count':1}
+        else:
+            raise AssertionError('missing close control was not held')
+
         assert worker._profile_identity(['1','sample','a','b','c','x'])==worker._profile_identity(['2','sample','a','b','c','x'])
         assert worker._profile_identity(['1','sample','a','b','c','x'])!=worker._profile_identity(['1','other','a','b','c','x'])
         page.set_content('<div class="mt-panel"><button>اطلاعات شخصی</button><button>اطلاعات شخصی</button></div>')

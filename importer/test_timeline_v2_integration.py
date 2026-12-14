@@ -67,6 +67,8 @@ def fixture(n, ambiguous=False, invalid=False, first_duration=""):
       <div class="ehr-modal-header"><button class="mt-panel-close" onclick="ehr.hidden=true;closed.push('ehr')">X</button></div>
       <div class="ehrFilterCont">
         <md-checkbox aria-checked="false" onclick="allFilter(this)"><div class="_md-label"><span>همه</span></div></md-checkbox>
+        <md-checkbox><div class="_md-label"><span>عکس ها</span><b>0</b></div></md-checkbox>
+        <md-checkbox><div class="_md-label"><span>مدارک</span><b>0</b></div></md-checkbox>
         <md-checkbox><div class="_md-label"><span>نوبت ها</span><b>2</b></div></md-checkbox>
       </div><md-progress-linear id="busy"></md-progress-linear>
       <section id="cards" hidden>

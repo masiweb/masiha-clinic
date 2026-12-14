@@ -30,7 +30,7 @@ class Navigation(LiveDB):
             self.assertTrue(worker.bridge('source_id_live_init',run_id=n)['ok'])
             targets=worker.bridge('source_id_live_page',run_id=n,page=1,ids=[identifier])['targets']
             sid.live_record(worker,page,{'source_url':base.SOURCE},self.storage,{'account_key':account},1,(identifier,),targets[0])
-            self.assertEqual(page.evaluate('closed'),['profile','ehr'])
+            self.assertEqual(page.evaluate('closed'),['profile','ehr','ehr'])
             self.assertEqual(page.evaluate('downloads'),4)
             self.assertEqual(self.sql(f"SELECT processed,saved FROM import_runs WHERE id={n}"),'1\t1')
             self.assertEqual(self.sql(f"SELECT COUNT(*) FROM boghrat_patient_source_ids WHERE account_key='{account}'"),'1')
@@ -39,7 +39,7 @@ class Navigation(LiveDB):
             # A completed chart must never open either reader again.
             targets=worker.bridge('source_id_live_page',run_id=n,page=1,ids=[identifier])['targets']
             sid.live_record(worker,page,{'source_url':base.SOURCE},self.storage,{'account_key':account},1,(identifier,),targets[0])
-            self.assertEqual(page.evaluate('closed'),['profile','ehr'])
+            self.assertEqual(page.evaluate('closed'),['profile','ehr','ehr'])
     def test_wrong_ehr_blocks_before_write(self):
         n=94;identifier='navigation-mismatch'
         account=self.start_live(n,1)
@@ -70,7 +70,7 @@ class Navigation(LiveDB):
             targets=worker.bridge('source_id_live_page',run_id=n,page=1,ids=[identifier])['targets']
             sid.live_record(worker,page,{'source_url':base.SOURCE},self.storage,{'account_key':account},1,(identifier,),targets[0])
             self.assertEqual(len(attempts),2)
-            self.assertEqual(page.evaluate('closed'),['profile','ehr'])
+            self.assertEqual(page.evaluate('closed'),['profile','ehr','ehr'])
             self.assertEqual(page.evaluate('downloads'),4)
             self.assertFalse(page.locator('#reader').is_visible())
             self.assertEqual(self.sql(f"SELECT status FROM import_checkpoints WHERE run_id={n}"),'complete')
