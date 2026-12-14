@@ -40,7 +40,7 @@ chgrp -R www-data /opt/masiha-importer
 chmod -R g+rX /opt/masiha-importer
 # The fresh schema is initialized once by init.py. Do not replay old schema
 # fragments against an existing clinical database.
-install -d -m 700 -o www-data -g www-data /var/lib/masiha-clinic/importer /var/lib/masiha-clinic/importer/chrome-home /var/lib/masiha-clinic/importer/chrome-config /var/lib/masiha-clinic/importer/chrome-cache /var/lib/masiha-clinic/importer/chrome-tmp /var/lib/masiha-clinic/patient-photos /var/lib/masiha-clinic/documents
+install -d -m 700 -o www-data -g www-data /var/lib/masiha-clinic/importer /var/lib/masiha-clinic/importer/chrome-home /var/lib/masiha-clinic/importer/chrome-config /var/lib/masiha-clinic/importer/chrome-cache /var/lib/masiha-clinic/importer/chrome-tmp /var/lib/masiha-clinic/importer/controller-tmp /var/lib/masiha-clinic/patient-photos /var/lib/masiha-clinic/documents
 for unit in masiha-browser-display.service masiha-manual-browser.service masiha-browser-vnc.service masiha-browser-web.service masiha-importer.service masiha-importer.timer; do
   install -m 644 "$ROOT/deploy/systemd/$unit" "/etc/systemd/system/$unit"
 done

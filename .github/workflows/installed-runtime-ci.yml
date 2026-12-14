@@ -26,6 +26,9 @@ jobs:
           sudo bash -c 'test "$(git -C "$PWD" rev-parse HEAD)" = "$(jq -r .commit /var/www/masiha-clinic/deploy/release.json)"'
       - name: Check service and runtime health
         run: sudo bash /var/www/masiha-clinic/deploy/check-install.sh http://127.0.0.1
+      - name: Real synthetic CDP download in the installed worker's isolation
+        run: |
+          sudo systemd-run --quiet --wait --pipe --collect --property=User=www-data --property=Group=www-data --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ProtectHome=true --property=NoNewPrivileges=true --property=ReadWritePaths=/var/lib/masiha-clinic/importer --property=RuntimeMaxSec=40 --setenv=TMPDIR=/var/lib/masiha-clinic/importer/controller-tmp --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers /opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/deploy/check-import-download.py
       - name: Reject a second fresh initialization
         run: |
           if sudo bash setup.sh 127.0.0.1 --ip-only; then

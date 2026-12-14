@@ -213,7 +213,8 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
 
     def test_unmapped_and_ambiguous_practitioners_require_review(self):
         run = 208
-        ids = ["clinical-unmapped", "clinical-ambiguous", "clinical-mapped"]
+        ids = ["clinical-unmapped", "clinical-ambiguous", "clinical-mapped",
+               "clinical-bootstrap-a", "clinical-bootstrap-b", "clinical-role-missing"]
         self.sql("""INSERT INTO staff(username,name,password_hash,role) VALUES
           ('fixture-prac-a','آقای کیانی','none','therapist'),('fixture-prac-b','خانم كيانی','none','therapist');
           INSERT INTO import_source_practitioners(source_name,normalized_key)
@@ -223,7 +224,10 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
             event = dict(code="101", date=DATE, time="09:00", status="ویزیت شده", practitioner_role="doctor")
             for i, name, reason in [(1, "دکتر نام تازه", "unmapped_practitioner"),
                                     (2, "دکتر کيانی", "ambiguous_practitioner_mapping")]:
-                result = self.write(run, account, i, ids[i-1], [dict(event, practitioner=name)])
+                # Strict mode still rejects unknown labels. Bootstrap mode
+                # must still reject an ambiguous normalized practitioner.
+                with patch.dict("os.environ", {"MASIHA_BOOTSTRAP_SOURCE_CATALOG": "1" if i == 2 else "0"}):
+                    result = self.write(run, account, i, ids[i-1], [dict(event, practitioner=name)])
                 self.assertEqual(result["error"], "practitioner_mapping_review")
                 self.assertEqual(result["detail"]["reason"], reason)
                 self.assertEqual(result["detail"]["candidate_count"], i-1 if i == 1 else 2)
@@ -236,3 +240,27 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
             self.assertEqual(self.sql(f"""SELECT a.source_practitioner,a.source_practitioner_role,s.username
                   FROM boghrat_appointment_identity a JOIN physio_sessions v ON v.id=a.session_id
                   JOIN staff s ON s.id=v.therapist_id WHERE a.account_key='{account}'"""), "دکتر  كيانی\tdoctor\tfixture-prac-b")
+            # Simulate the missing reference data of a truly fresh install.
+            # The explicitly configured source clinic has no destination match.
+            previous_clinic = self.sql("SELECT HEX(clinic_name) FROM import_connections WHERE id=1")
+            try:
+                self.sql("UPDATE import_connections SET clinic_name='Synthetic Imported Clinic' WHERE id=1")
+                with patch.dict("os.environ", {"MASIHA_BOOTSTRAP_SOURCE_CATALOG": "1"}):
+                    for ordinal, name in [(4, "دکتر درمانگر آزمایشی"), (5, "خانم درمانگر آزمایشی")]:
+                        result = self.write(run, account, ordinal, ids[ordinal-1], [dict(event, practitioner=name)])
+                        self.assertTrue(result["ok"], result)
+                    result = self.write(run, account, 6, ids[5], [dict(event, practitioner="فرد آزمایشی دیگر", practitioner_role="")])
+                    self.assertEqual(result["error"], "practitioner_mapping_review")
+                self.assertEqual(self.sql("""SELECT COUNT(*),MIN(s.active),MIN(s.deleted)
+                    FROM staff s JOIN import_source_practitioner_map m ON m.staff_id=s.id
+                    JOIN import_source_practitioners p ON p.id=m.source_practitioner_id
+                    WHERE p.source_name='دکتر درمانگر آزمایشی' AND s.role='therapist' AND m.mapping_mode='auto'"""), "1\t0\t0")
+                self.assertEqual(self.sql(f"""SELECT COUNT(*),COUNT(DISTINCT s.therapist_id),COUNT(DISTINCT s.clinic_id)
+                    FROM physio_sessions s JOIN boghrat_appointment_identity a ON a.session_id=s.id
+                    JOIN clinics c ON c.id=s.clinic_id
+                    WHERE a.account_key='{account}' AND c.name='Synthetic Imported Clinic' AND c.active=0"""), "2\t1\t1")
+                self.assertEqual(self.sql(f"""SELECT COUNT(*) FROM boghrat_timeline_clinics m
+                    JOIN clinics c ON c.id=m.clinic_id
+                    WHERE m.account_key='{account}' AND c.name='Synthetic Imported Clinic' AND c.active=0"""), "1")
+            finally:
+                self.sql(f"UPDATE import_connections SET clinic_name=UNHEX('{previous_clinic}') WHERE id=1")

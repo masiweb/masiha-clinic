@@ -11,6 +11,10 @@ Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/masiha-importer/browsers
 Environment=HOME=/var/lib/masiha-clinic/importer/chrome-home
 Environment=XDG_CONFIG_HOME=/var/lib/masiha-clinic/importer/chrome-config
 Environment=XDG_CACHE_HOME=/var/lib/masiha-clinic/importer/chrome-cache
+# Chromium and the CDP driver must see the same absolute artifact path.
+# Keep PrivateTmp enabled; use an owner-only directory outside its mount.
+Environment=TMPDIR=/var/lib/masiha-clinic/importer/controller-tmp
+Environment=MASIHA_BOOTSTRAP_SOURCE_CATALOG=1
 WorkingDirectory=/var/www/masiha-clinic/importer
 ExecStart=/opt/masiha-importer/venv/bin/python /var/www/masiha-clinic/importer/worker.py
 UMask=0077
@@ -21,7 +25,7 @@ ProtectHome=true
 ReadWritePaths=/var/lib/masiha-clinic/importer /var/lib/masiha-clinic/patient-photos /var/lib/masiha-clinic/documents
 MemoryMax=1280M
 MemorySwapMax=2G
-CPUQuota=50%
+CPUQuota=100%
 TimeoutStartSec=infinity
 TimeoutStopSec=30
 

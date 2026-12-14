@@ -41,6 +41,14 @@ The runtime checks include actual loopback listeners and CDP, RFB and WebSocket 
 
 Security: ports 5900, 6080 and 9222 have no public listeners; their access boundary is the dedicated trusted host plus the HTTPS administrator gateway. Do not share the machine with untrusted local users. The Playwright-compatible Chromium runs without its internal sandbox, as the non-root service account with systemd filesystem restrictions; treat the viewer as administrator-only and visit trusted source pages. Do not forward the loopback ports externally.
 
+## Historical source catalog bootstrap
+
+The installed source-ID worker may create an inactive historical practitioner placeholder for a verified, explicit source practitioner label when there is no unambiguous existing mapping. It has a random password, no permissions, and cannot log in. Ambiguous names, stale mappings, missing source roles and unknown labels still require review. The verified configured source clinic can likewise be created as an inactive historical clinic when no exact destination match exists; an existing clinic is never renamed or arbitrarily linked. Administrators may review these reference records before enabling them for scheduling. The worker's `MASIHA_BOOTSTRAP_SOURCE_CATALOG` environment setting controls this behavior; legacy callers and unset settings retain strict review behavior.
+
+The browser and Playwright controller share an owner-only artifact directory outside the systemd private /tmp namespace. Keep `PrivateTmp=true`; the installed CI smoke test now downloads an actual synthetic file through the shared CDP driver. The CPU quota is one full logical core (100%, matching the previously deployed worker), not the entire two-core host.
+
+A runtime-only repair does not upgrade changed importer code. Do not deploy this engine change over a running importer or replay the fresh database schema; a separate compatible code upgrade must be validated before in-place deployment.
+
 ## Boundaries
 
 This is a code release for a new empty server, not an operational database backup. In-place upgrades are not validated. Do not run legacy upgrade scripts on production. The previous release passed clean-install CI; the current commit requires its own CI result. Unlimited traversal was tested with synthetic data; full real-source traversal and the dashboard's destructive reset have not been end-to-end validated. A fresh authorized Boghrat session and transfer must be tested manually. The production server is not modified by publishing this release.

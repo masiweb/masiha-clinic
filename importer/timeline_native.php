@@ -156,7 +156,14 @@ function timelinePractitionerKey(string $name):string {
  return mb_strtolower(preg_replace('/^(?:(?:آقای|خانم|آقا|دکتر) )+/u','',$name));
 }
 
-function timelinePractitioner(string $name):int {
+// Source-ID mode has already bound the patient and source account before
+// timelineSession runs. The installed worker opts into historical catalog
+// bootstrap; other callers and legacy imports remain review-only by default.
+function timelineBootstrapCatalogEnabled(int $runId):bool {
+ return getenv('MASIHA_BOOTSTRAP_SOURCE_CATALOG')==='1' && sourceIdMode($runId);
+}
+
+function timelinePractitioner(string $name,bool $createHistorical=false):int {
  $key=timelinePractitionerKey($name);
  timelineRequire($key!=='','appointment_practitioner_unconfirmed');
  $explicit=[];
@@ -169,11 +176,60 @@ function timelinePractitioner(string $name):int {
   foreach(q("SELECT id,name FROM staff WHERE role='therapist' AND deleted=0")->fetchAll() as $row)
    if(timelinePractitionerKey($row['name'])===$key)$matches[(int)$row['id']]=true;
  }
+ // A missing verified source label can become a disabled historical
+ // placeholder, never an active login or a grant of permissions. Do not
+ // overwrite an existing mapping, resurrect deleted accounts, or guess
+ // when the same normalized name is already associated with other roles.
+ if(!$matches && $createHistorical && mb_strlen($name)<=160 &&
+    preg_match('/^[\p{L}\p{M}\p{Zs}\x{200C}\x{200D}.\-]+$/uD',$name)===1 &&
+    preg_match('/\p{L}{2}/u',$key)===1 &&
+    !in_array($key,['دکتر','پزشک','درمانگر','آقا','آقای','خانم','نامشخص','نا مشخص','بدون نام','ندارد','unknown','none','doctor','therapist'],true)) {
+  $conflict=false;
+  foreach(q('SELECT name FROM staff')->fetchAll() as $row)
+   if(timelinePractitionerKey($row['name'])===$key)$conflict=true;
+  foreach(q('SELECT src.source_name FROM import_source_practitioners src
+      JOIN import_source_practitioner_map m ON m.source_practitioner_id=src.id')->fetchAll() as $row)
+   if(timelinePractitionerKey($row['source_name'])===$key)$conflict=true;
+  $username='boghrat_hist_'.substr(hash('sha256',$key),0,48);
+  if(!$conflict && !q('SELECT id FROM staff WHERE username=?',[$username])->fetchColumn()){
+   $sourceId=importCatalogId('import_source_practitioners',$name);
+   $source=q('SELECT source_name FROM import_source_practitioners WHERE id=?',[$sourceId])->fetch();
+   if($source && timelinePractitionerKey($source['source_name'])===$key &&
+      !q('SELECT staff_id FROM import_source_practitioner_map WHERE source_practitioner_id=?',[$sourceId])->fetchColumn()){
+    q("INSERT INTO staff(username,name,password_hash,role,active,deleted)
+       VALUES(?,?,?,'therapist',0,0)",[$username,$name,password_hash(bin2hex(random_bytes(32)),PASSWORD_DEFAULT)]);
+    $staffId=timelineLastId();
+    q('INSERT INTO staff_permissions(staff_id,permissions) VALUES(?,?)',
+      [$staffId,json_encode(defaultsFor(''),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)]);
+    q("INSERT INTO import_source_practitioner_map(source_practitioner_id,staff_id,mapping_mode)
+       VALUES(?,?,'auto')",[$sourceId,$staffId]);
+    return $staffId;
+   }
+  }
+ }
  if(count($matches)!==1)
   throw new TimelineReview('practitioner_mapping_review',null,
    ['reason'=>$matches?'ambiguous_practitioner_mapping':'unmapped_practitioner',
     'stage'=>'practitioner_mapping','section'=>'destination','card_type'=>'appointment','candidate_count'=>count($matches)]);
  return (int)array_key_first($matches);
+}
+
+function timelineClinic(array $run,string $clinicName,bool $createHistorical):int {
+ $clinics=q('SELECT c.id FROM boghrat_timeline_clinics m JOIN clinics c ON c.id=m.clinic_id WHERE m.account_key=?',
+   [$run['account_key']])->fetchAll(PDO::FETCH_COLUMN);
+ if(!$clinics)$clinics=q('SELECT id FROM clinics WHERE name=?',[$clinicName])->fetchAll(PDO::FETCH_COLUMN);
+ if(!$clinics && $createHistorical){
+  // The source clinic is configured explicitly and verified by the reception
+  // navigation. Never relabel the existing clinic or bind an ambiguous match.
+  $name=trim($clinicName);
+  timelineRequire($name!=='' && mb_strlen($name)<=160 && !preg_match('/[\p{Cc}]/u',$name),'clinic_mapping_review');
+  q("INSERT INTO clinics(name,address,phone,active) VALUES(?,'','',0)",[$name]);
+  $id=timelineLastId();
+  q('INSERT INTO boghrat_timeline_clinics(account_key,clinic_id) VALUES(?,?)',[$run['account_key'],$id]);
+  $clinics=[$id];
+ }
+ timelineRequire(count($clinics)===1,'clinic_mapping_review');
+ return (int)$clinics[0];
 }
 
 function timelineSession(array $event,int $recordId,int $pid,array $run,string $clinicName): array {
@@ -220,11 +276,9 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
      [$pid,$date,$date])->fetchColumn();
   timelineRequire(!$unmapped,'appointment_mapping_review');
   $start=$date.' '.timelineTime($event['time']??'');
-  $staffId=timelinePractitioner($practitioner);
-  $clinics=q('SELECT c.id FROM boghrat_timeline_clinics m JOIN clinics c ON c.id=m.clinic_id WHERE m.account_key=?',
-      [$run['account_key']])->fetchAll(PDO::FETCH_COLUMN);
-  if (!$clinics) $clinics=q('SELECT id FROM clinics WHERE name=?',[$clinicName])->fetchAll(PDO::FETCH_COLUMN);
-  timelineRequire(count($clinics)===1,'clinic_mapping_review');
+  $bootstrap=timelineBootstrapCatalogEnabled((int)$run['id']);
+  $staffId=timelinePractitioner($practitioner,$bootstrap && in_array($role,['doctor','therapist'],true));
+  $clinicId=timelineClinic($run,$clinicName,$bootstrap);
   $items=$event['service_items']??[];
   $service=count($items)===1?timelineService($items[0]['name']):null;
   $end=timelineAppointmentEnd($event,$start);
@@ -233,7 +287,7 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
   $price=count($prices)===count($items) && !in_array(null,$prices,true)?array_sum($prices):0;
   q("INSERT INTO physio_sessions(episode_id,therapist_id,starts_at,ends_at,room,status,treatment,notes,created_by,clinic_id,service_id,price_snapshot)
      VALUES(?,?,?,?,'',?,'',?,?,?,?,?)",[$episode,$staffId,$start,$end,$status,(string)($event['notes']??''),
-     $run['created_by'],$clinics[0],$service['id']??null,max(0,$price)]);
+     $run['created_by'],$clinicId,$service['id']??null,max(0,$price)]);
   $existing=timelineLastId();
   $session=['id'=>$existing,'episode_id'=>$episode,'starts_at'=>$start];
  }
