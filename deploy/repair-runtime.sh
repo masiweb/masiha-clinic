@@ -44,7 +44,7 @@ trap 'rc=$?; if ((rc)); then echo "Repair incomplete; do not use as a validated 
 # Deploy only tracked runtime assets. Keep release marker until health passes.
 rsync -a --chown=root:root --exclude release.json --exclude __pycache__/ --exclude '*.pyc' "$ROOT/deploy/" "$APP/deploy/"
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
-chmod -R go-w "$APP/deploy"
+chmod -R a+rX,go-w "$APP/deploy"
 bash "$APP/deploy/install-report-exporter.sh"
 bash "$APP/deploy/install-importer.sh" --preserve-timer
 if ! systemctl cat masiha-sms-worker.timer >/dev/null 2>&1; then
