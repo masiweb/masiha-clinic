@@ -45,7 +45,10 @@ def verify_parallel(fixture, source, executable):
       <div class="content"><section class="ehr-records-section">
       <button aria-label="دانلود" onclick="fixtureDownload()">Download</button>
       </section></div></section>"""
-    html = html.replace(b'<div class="ehrFilterCont">', blob_card.encode() + b'<div class="ehrFilterCont">')
+    filters = ('<md-checkbox aria-checked="false"><div class="_md-label"><span>عکس ها</span><b>0</b></div></md-checkbox>'
+               '<md-checkbox aria-checked="false"><div class="_md-label"><span>مدارک</span><b>0</b></div></md-checkbox>').encode()
+    html = html.replace(b'<div class="ehrFilterCont">',
+                        blob_card.encode() + b'<div class="ehrFilterCont">' + filters)
     import json
     html += f"""<script>
      function fixtureDownload(){{
@@ -112,8 +115,11 @@ def verify_parallel(fixture, source, executable):
         worker.write_text(worker.read_text().replace(
             "b'--remote-debugging-port=9222' in args", "b'--remote-debugging-port=0' in args"))
         coordinator.write_text(coordinator.read_text().replace("127.0.0.1:9222", f"127.0.0.1:{port}"))
-        result = subprocess.run([sys.executable, str(worker)], env=dict(os.environ, MASIHA_CONFIG=str(fixture.root/"config.php")),
-                                timeout=110, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        result = subprocess.run(
+            [sys.executable, str(worker)],
+            env=dict(os.environ, MASIHA_CONFIG=str(fixture.root/"config.php"),
+                     MASIHA_BOOTSTRAP_SOURCE_CATALOG="1"),
+            timeout=110, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(result.stdout, end="", flush=True)
         state = fixture.sql("SELECT status,processed FROM import_runs WHERE id=88")
         assert result.returncode == 0 and state == "complete\t1", (result.returncode, state)

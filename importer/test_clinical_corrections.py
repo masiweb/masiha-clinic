@@ -144,9 +144,14 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
         worker.checkpoint("checkpoint_begin", canonical, 1, ordinal-1, revisit)
         identity = dict(source_key=canonical, name=profile["name"], mobile=profile["mobile"],
                         national_id="", page=1, row=ordinal-1, profile=dict(mobile=profile["mobile"], national_id=""))
-        return worker.bridge("timeline_save", run_id=run, identity=identity, revisit=revisit,
-                             appointments=events, transactions=list(tx), snapshot=snapshot or {}, forms=[], files=list(files),
-                             source_id_proof=dict(source_id=identifier, row_hash=rowhash))
+        result = worker.bridge("timeline_save", run_id=run, identity=identity, revisit=revisit,
+                               appointments=events, transactions=list(tx), snapshot=snapshot or {}, forms=[], files=list(files),
+                               source_id_proof=dict(source_id=identifier, row_hash=rowhash))
+        if result.get("ok") and not result.get("finance_pending"):
+            self.complete_empty_media_scans(None, result["record_id"], canonical, base.SOURCE, self.storage)
+            worker.checkpoint("checkpoint_finish", canonical, 1, ordinal-1, revisit,
+                              new_record=bool(result.get("new_record")))
+        return result
 
     def test_isolated_ownership_with_reused_codes_and_account_receipts(self):
         run = 207
@@ -220,7 +225,7 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
           VALUES('دکتر کیانی',SHA2('fixture-practitioner',256));""")
         with patch.object(worker, "RUN", run):
             account = self.start_fixture(run, ids)
-            event = dict(code="101", date=DATE, time="09:00", status="ویزیت شده", practitioner_role="doctor")
+            event = dict(code="101", date=DATE, time="09:00", status="ویزیت شده", practitioner_role="therapist")
             for i, name, reason in [(1, "دکتر نام تازه", "unmapped_practitioner"),
                                     (2, "دکتر کيانی", "ambiguous_practitioner_mapping")]:
                 result = self.write(run, account, i, ids[i-1], [dict(event, practitioner=name)])
@@ -235,4 +240,4 @@ class ClinicalDatabase(source_fixture.SourceIdIntegration):
             self.assertTrue(result["ok"], result)
             self.assertEqual(self.sql(f"""SELECT a.source_practitioner,a.source_practitioner_role,s.username
                   FROM boghrat_appointment_identity a JOIN physio_sessions v ON v.id=a.session_id
-                  JOIN staff s ON s.id=v.therapist_id WHERE a.account_key='{account}'"""), "دکتر  كيانی\tdoctor\tfixture-prac-b")
+                  JOIN staff s ON s.id=v.therapist_id WHERE a.account_key='{account}'"""), "دکتر  كيانی\ttherapist\tfixture-prac-b")

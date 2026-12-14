@@ -33,6 +33,9 @@ class DiscountPolicy(LiveDB):
                 self.assertEqual(self.sql(f"SELECT COUNT(*) FROM patient_account_ledger WHERE pid={pid}"),'0')
                 return
             self.assertFalse(result.get('finance_pending'),result)
+            worker._mark_scan(result['record_id'],'gallery','gallery',None,0,0,0,'complete','')
+            worker._mark_scan(result['record_id'],'documents','documents',None,0,0,0,'complete','')
+            worker.checkpoint('checkpoint_finish',canonical,1,0,new_record=bool(result.get('new_record')))
             self.assertEqual(self.sql(f"SELECT status FROM import_checkpoints WHERE run_id={n}"),'complete')
             ledger=self.sql(f"SELECT entry_date,entry_type,debit_toman,credit_toman FROM patient_account_ledger WHERE pid={pid}")
             billing=self.sql(f"SELECT m.appointment_code,b.base_toman,b.discount_toman,b.net_toman FROM episode_billing b JOIN physio_sessions s ON s.episode_id=b.episode_id JOIN boghrat_appointment_identity m ON m.session_id=s.id WHERE m.account_key='{account}'")

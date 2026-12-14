@@ -4,6 +4,10 @@ umask 027
 
 [[ $EUID = 0 ]] || { echo 'Run with sudo/root'; exit 1; }
 
+[[ ! -e /etc/masiha-clinic/config.php && ! -e /etc/masiha-clinic/install.json ]] || {
+  echo 'Existing configuration: use the matching runtime repair or validated upgrade, never fresh setup.'
+  exit 1
+}
 source /etc/os-release
 [[ ${ID:-} = ubuntu && ${VERSION_ID:-} = 24.04 ]] || {
   echo 'Ubuntu 24.04 is required'
@@ -66,9 +70,14 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo '[1/9] Installing OS packages...'
 apt-get update
+export MASIHA_APT_UPDATED=1
 apt-get install -y   ca-certificates curl git jq rsync unzip zip openssl cron   nginx mariadb-server   php8.3-fpm php8.3-cli php8.3-mysql php8.3-mbstring php8.3-intl   php8.3-curl php8.3-gd php8.3-xml php8.3-zip   python3 python3-venv python3-pip python3-requests   xvfb xauth   certbot python3-certbot-nginx
 
 systemctl enable --now mariadb php8.3-fpm nginx cron
+[[ -z $(mariadb -Nse "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='masiha_clinic'") ]] || {
+  echo 'Existing clinic database: fresh setup refuses to overwrite it.'
+  exit 1
+}
 
 echo '[2/9] Initializing database and private configuration...'
 python3 "$ROOT/deploy/init.py"
@@ -80,10 +89,10 @@ for dir in app public deploy importer; do
   rsync -a --delete     --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.bak*'     "$ROOT/$dir/" "$APP/$dir/"
 done
 install -m 755 "$ROOT/setup.sh" "$APP/setup.sh"
+# Runtime application code must not remain writable by the checkout owner.
+chown -R root:root "$APP"
+chmod -R a+rX,go-w "$APP"
 release_commit=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
-if [[ $release_commit =~ ^[0-9a-f]{40}$ ]]; then
-  printf '{"commit":"%s"}\n' "$release_commit" > "$APP/deploy/release.json"
-fi
 
 find "$APP/app" "$APP/public" -type d -exec chmod 755 {} +
 find "$APP/app" "$APP/public" -type f -exec chmod 644 {} +
@@ -111,8 +120,9 @@ rm -f /etc/nginx/sites-enabled/default
 nginx -t
 systemctl reload php8.3-fpm nginx
 
-echo '[6/9] Installing Boghrat importer and Chromium...'
+echo '[6/9] Installing Boghrat importer, shared browser and SMS worker...'
 bash "$ROOT/deploy/install-importer.sh"
+bash "$ROOT/deploy/install-sms-worker.sh"
 
 echo '[7/9] Installing backup job...'
 install -m 700 "$ROOT/deploy/backup.sh" /usr/local/sbin/masiha-backup
@@ -137,11 +147,32 @@ systemctl is-active mariadb
 systemctl is-active php8.3-fpm
 systemctl is-active nginx
 systemctl is-active masiha-importer.timer
+if (( USE_SSL )); then
+  bash "$APP/deploy/check-install.sh" "https://$TARGET"
+else
+  bash "$APP/deploy/check-install.sh"
+  echo 'Browser access through the panel is unavailable until HTTPS is configured.'
+fi
 
 echo
 echo 'Boghrat outbound-network preflight:'
 if [[ ${MASIHA_SKIP_SOURCE_PREFLIGHT:-0} != 1 ]]; then
   bash "$ROOT/deploy/check-boghrat-network.sh" 1 || true
+fi
+
+# Publish the release marker only after installation and health checks pass.
+# PHP-FPM runs as www-data, so the marker must be world-readable.
+if [[ $release_commit =~ ^[0-9a-f]{40}$ ]]; then
+  printf '{"commit":"%s"}\n' "$release_commit" > "$APP/deploy/release.json"
+  chmod 644 "$APP/deploy/release.json"
+  runuser -u www-data -- test -r "$APP/deploy/release.json"
+  if (( USE_SSL )); then
+    curl -fsS --max-time 15 "$CHECK_URL" |
+      python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["ok"] is True and data["release"] == sys.argv[1]' "$release_commit"
+  else
+    curl -fsS --max-time 15 -H "Host: $TARGET" "$CHECK_URL" |
+      python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["ok"] is True and data["release"] == sys.argv[1]' "$release_commit"
+  fi
 fi
 
 cat <<OUT
@@ -155,8 +186,8 @@ Private storage: /var/lib/masiha-clinic
 Importer service: masiha-importer.service
 Importer timer: masiha-importer.timer
 
-Test URL:
-  http://$TARGET/
+Application URL:
+  $CHECK_URL (health endpoint)
 
 Logs:
   journalctl -fu masiha-importer.service -o cat

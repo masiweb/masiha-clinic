@@ -59,6 +59,16 @@ php_admin_value[upload_tmp_dir] = {root}/uploads
             .replace("/var/www/masiha-clinic/public", str(project / "public"))
             .replace("include fastcgi_params;", "include /etc/nginx/fastcgi_params;")
             .replace("/run/php/php8.3-fpm.sock", str(fpm_socket)))
+    # Keep the new gateway in the isolated TLS fixture, but route PHP
+    # authentication through the fixture rather than production paths.
+    browser_gateway = (project / "deploy/masiha-import-browser.conf").read_text()
+    browser_gateway = (browser_gateway
+        .replace("/var/www/masiha-clinic/app/", str(project / "app") + "/")
+        .replace("/run/php/php8.3-fpm.sock", str(fpm_socket)))
+    site = site.replace(
+        "include /var/www/masiha-clinic/deploy/masiha-import-browser.conf;",
+        browser_gateway,
+    )
     config = root / "nginx.conf"
     config.write_text(f"""worker_processes 1;
 pid {root}/nginx.pid;
