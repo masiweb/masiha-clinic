@@ -152,16 +152,35 @@ def split_services(value):
     if not text:
         return []
     items = []
-    # Only separators outside price parentheses delimit services.
-    for part in re.split(r"\s*،\s*(?![^()]*\))", text):
+    # Preserve thousands separators and parentheses in service names.
+    parts = []
+    start = depth = 0
+    for i, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (char == "،" or
+                (char == "," and re.search(rf"\(-?{MONEY_AMOUNT}\)\s*$", text[start:i]))):
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    for part in parts:
         part = clean(part)
         if not part:
             continue
         match = re.fullmatch(rf"(.*?)\s*\((-?{MONEY_AMOUNT})\)", part)
         name = clean(match.group(1)) if match else part
         amount = money_number(match.group(2)) if match else None
+        # A visible multiplier is a count of individual service occurrences;
+        # the parenthesized amount is the price per occurrence.
+        repeated = re.fullmatch(r"([1-9]\d{0,2})\s*[×xX⨯]\s*(.+)", name)
+        if repeated:
+            count, name = int(repeated.group(1)), clean(repeated.group(2))
+        else:
+            count = 1
         if name:
-            items.append({"name": name, "amount_toman": amount})
+            items.extend({"name": name, "amount_toman": amount} for _ in range(count))
     return items
 
 
@@ -317,6 +336,12 @@ def extract_history_summary(history, *, verified_only=False):
                 if re.fullmatch(rf"{MONEY_AMOUNT}(?:\s+تومان)?", nxt) and re.search(r"کد|هزینه|مجموع", value):
                     line += " " + raw_lines[i+1]
                     i += 1
+            if re.search(r"خدمات ارائه شده\s*[:：]", clean(line)):
+                while i+1 < len(raw_lines) and re.fullmatch(
+                        rf"[1-9]\d{{0,2}}\s*[×xX⨯]\s*.+\s*\(-?{MONEY_AMOUNT}\)",
+                        clean(raw_lines[i+1])):
+                    i += 1
+                    line += "، " + raw_lines[i]
             if re.search(r"کالاهای ثبت شده\s*[:：]", clean(line)):
                 while i+1 < len(raw_lines) and re.match(r"^\d+(?:[.٫]\d{1,3})?\s*[×xX⨯]\s*\S", clean(raw_lines[i+1])):
                     i += 1

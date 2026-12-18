@@ -257,6 +257,14 @@ def live_record(w,page,c,storage,r,n,ids,target):
         if not isinstance(exc,w.ReadinessTimeout):
             exc=w.ReadinessTimeout(stage,n,index)
         print('Source ID UI retry: ordinal=%d stage=%s attempt=%d'%(ordinal,stage,attempt+1),flush=True)
+        if stage=='history_tab' and phase=='record':
+            # Do not consume a failing record or continue a potentially
+            # stale browser generation. The durable ID and exact location
+            # are checked by the bridge before the coordinator is notified.
+            bridge_ok(w,'source_id_hold',**loc,error_code='readiness_timeout_history_tab',
+                      detail={'stage':'history_tab','reason':'coordinated_restart','attempt':attempt+1})
+            print('Source ID history tab recovery requested: ordinal=%d'%ordinal,flush=True)
+            raise w.Stop('history_tab_restart','error')
         if attempt==3 or getattr(exc,'local_retry_exhausted',False):
             if not record_timeout(exc):
                 if observed or phase=='record':

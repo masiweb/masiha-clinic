@@ -54,7 +54,7 @@ PAGE_GUARD=100000
 RETRYABLE_GENERATION={
     'source_id_list_changed','list_changed_resume_review',
     'channel_reconnect_exhausted','tab_reopen_exhausted','readiness_timeout',
-    'browser_transport_retry','reception_tab_closed','manual_browser_unavailable',
+    'browser_transport_retry','reception_tab_closed','manual_browser_unavailable','history_tab_restart',
     'reception_not_ready','memory_guard',
 }
 
@@ -62,6 +62,7 @@ def generation_retry(codes,phase,clean_exit):
     if not clean_exit or not codes or any(code not in RETRYABLE_GENERATION for code in codes):
         return None
     if phase=='done':return None
+    if 'history_tab_restart' in codes:return 'history_tab_restart'
     return next((code for code in reversed(codes) if code in ('source_id_list_changed','list_changed_resume_review')),codes[-1])
 
 def defer_generation(code):
@@ -507,6 +508,43 @@ def run_generation(r,c,login_c,storage,count,workers,renew=False):
         return run_controlled_generation(r,c,login_c,storage,count,workers,controller)
 
 
+def resume_history_target(fresh,c,storage,r):
+    """Retry the exact durable failed ID before dispatching more admissions.
+    If the page moved, use the normal verified ordered sweep instead of
+    assuming that the old row still belongs to the same person.
+    """
+    recovery=s.bridge_ok(w,'source_id_history_retry')
+    target=recovery.get('target')
+    if not target:return False
+    n=int(target['page_no'])
+    rows=recovery.get('rows',[])
+    expected=tuple(item['source_id'] for item in rows)
+    # A full match is required; do not admit unknown IDs out of page order.
+    if not expected or [int(item['row_no']) for item in rows]!=list(range(len(rows))):
+        print('History recovery: durable page layout changed; verified sweep required',flush=True)
+        return False
+    ids=page_ids_or_end(fresh,n)
+    index=int(target['row_no'])
+    if ids!=expected or not 0<=index<len(expected) or ids[index]!=target['source_id']:
+        print('History recovery: source list changed; verified sweep required',flush=True)
+        return False
+    batch=s.bridge_ok(w,'source_id_live_page',page=n,ids=list(ids))['targets']
+    exact=next((x for x in batch if x['source_id']==target['source_id']
+                and int(x['ordinal'])==int(target['ordinal']) and int(x['index'])==index),None)
+    if not exact:raise w.Stop('source_id_list_changed','blocked')
+    if exact['status']=='complete':return True
+    print(f'History recovery: retrying admitted ordinal={target["ordinal"]} page={n} row={index+1}',flush=True)
+    old_wait=w.READINESS_SECONDS;old_personal=w.PERSONAL_TAB_READINESS_SECONDS
+    w.READINESS_SECONDS=25;w.PERSONAL_TAB_READINESS_SECONDS=30
+    try:
+        w._begin_image_capture(fresh,c['source_url'])
+        s.live_record(w,fresh,c,storage,r,n,ids,exact)
+    finally:
+        w._end_image_capture(fresh)
+        w.READINESS_SECONDS=old_wait;w.PERSONAL_TAB_READINESS_SECONDS=old_personal
+    return True
+
+
 def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
         c={**c,'_parallel_tab_cap':workers}
         state=s.bridge_ok(w,'source_id_live_init')
@@ -556,6 +594,7 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
             if not w._reception_route(fresh) or not w._ready_rows(fresh):
                 raise w.Stop('reception_not_ready','blocked')
             print('Parallel coordinator: reception session verified',flush=True)
+            resume_history_target(fresh,c,storage,r)
             available=memory_available()
             capacity=memory_limited_workers(workers,available)
             if capacity<1:raise w.Stop('memory_guard','blocked')
@@ -591,7 +630,10 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
                     for p in procs:p.join(.2)
             finally:
                 stop.set()
-                deadline=time.monotonic()+30
+                # Let in-flight browser reads and serialized bridge calls unwind;
+                # never restart a generation while a prior worker can still write.
+                history_restart=any(code=='history_tab_restart' for _,code in errors)
+                deadline=time.monotonic()+(90 if history_restart else 30)
                 for p in procs:p.join(max(0,deadline-time.monotonic()))
                 for p in procs:
                     if p.is_alive():p.terminate();p.join()
