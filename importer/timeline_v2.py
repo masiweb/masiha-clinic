@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 
 from media import normalize_jalali_date
-from parser import clean, practitioner_key
+from parser import clean, practitioner_key, standalone_goods_event
 
 class AppointmentReview(ValueError):
     def __init__(self, code, **detail):
@@ -26,7 +26,7 @@ TIMELINE_JS = r"""(root,mark)=>{
  const text=e=>e?.innerText||'';
  const dates=s=>[...digits(s).matchAll(/(1[345]\d{2})\s*[\/.-]\s*(\d{1,2})\s*[\/.-]\s*(\d{1,2})/g)]
     .map(m=>m[1]+'/'+m[2].padStart(2,'0')+'/'+m[3].padStart(2,'0'));
- const rawCodes=s=>[...digits(s).matchAll(/کد\s*نوبت\s*[:：]?\s*(\d+)/g)].map(m=>m[1]);
+ const rawCodes=s=>[...digits(s).matchAll(/کد[\s\u200c\u200e\u200f\u061c]*نوبت[\s\u200c\u200e\u200f\u061c]*[:：]?[\s\u200c\u200e\u200f\u061c]*(\d+)/g)].map(m=>m[1]);
  const codes=s=>[...new Set(rawCodes(s))];
  const practitionerKey=s=>s.replace(/[يك]/g,c=>c==='ي'?'ی':'ک').replace(/[\s‌]+/g,' ')
     .trim().replace(/^(?:(?:آقای|خانم|آقا|دکتر) )+/,'').toLowerCase();
@@ -45,18 +45,42 @@ TIMELINE_JS = r"""(root,mark)=>{
  if(mark)root.querySelectorAll('[data-masiha-timeline-file]').forEach(e=>e.removeAttribute('data-masiha-timeline-file'));
  if(mark)root.querySelectorAll('[data-masiha-timeline-form]').forEach(e=>e.removeAttribute('data-masiha-timeline-form'));
  const cards=[...root.querySelectorAll('.ehr-date-card')].filter(vis).map((card,index)=>{
-   const dateLinks=[...card.querySelectorAll('.ehr-date-card-dateLink')].filter(vis);
-   const ds=[...new Set(dateLinks.flatMap(e=>dates(text(e))))];
+   // The date belongs to this card's header, not its free-form content.
+   // In a responsive/background tab the header may have zero geometry
+   // while Angular has already bound the date in its nested anchor.
+   const dateLinks=[...card.querySelectorAll(':scope > .ehr-date-card-dateLink, :scope > .date .ehr-date-card-dateLink')]
+     .filter(e=>e.closest('.ehr-date-card')===card);
+   const ds=[...new Set(dateLinks.flatMap(e=>[...dates(e.textContent),...dates(text(e))]))];
    const content=[...card.children].filter(e=>e.classList.contains('content')&&vis(e));
    if(content.length!==1)return {index,date:'',appointments:[],records:[],structureError:true};
    const c=content[0];
    const paymentBlocks=[...c.querySelectorAll(paymentSelector)].filter(vis);
    const appts=[...c.querySelectorAll('.ehr-appointment-block')].filter(vis)
-    .filter(a=>!a.closest(paymentSelector)).map((a,i)=>{
-      const representations=rawCodes(text(a));
+    .filter(a=>!a.closest(paymentSelector) && !a.parentElement.closest('.ehr-appointment-block')).map((a,i)=>{
+      // Boghrat renders the fingerprint label and its numeric value in
+      // separate nodes. Read that field, including its summary-hidden value,
+      // rather than depending on rendered line breaks or the card width.
+      const fields=[...a.querySelectorAll('div')].filter(e=>
+        !e.closest('.ehr-records-section') &&
+        e.querySelector(':scope > i.material-icons')?.textContent.trim()==='fingerprint' &&
+        /کد[\s\u200c\u200e\u200f]*نوبت/.test(e.textContent||'') &&
+        e.querySelector(':scope > b'));
+      const structured=fields.map(e=>digits(e.querySelector(':scope > b').textContent).replace(/[\s\u200c\u200e\u200f\u061c]/g,'')).filter(x=>/^\d+$/.test(x));
+      let bodyText=text(a);
+      // Free-form notes and nested clinical documents may mention other
+      // appointments or times. They are not appointment identity fields.
+      const nonIdentity=[...a.querySelectorAll('.ehr-records-section, div')].filter(e=>
+        e.matches('.ehr-records-section') ||
+        (e.querySelector(':scope > b') && /(?:^|\s)توضیحات\s*[:：]/.test(e.textContent||'') &&
+         e.querySelector(':scope > i.material-icons')));
+      for(const e of nonIdentity){const t=text(e);if(t)bodyText=bodyText.replace(t,'');}
+      const visibleCodes=rawCodes(bodyText);
+      const representations=fields.length?structured:visibleCodes;
       const cs=[...new Set(representations)];
-      const times=[...digits(text(a).split('زمان ثبت نوبت')[0]).matchAll(/(?:^|[^\d])([01]?\d|2[0-3])\s*:\s*([0-5]\d)(?!\d)/g)].map(m=>m[1].padStart(2,'0')+':'+m[2]);
-      const body=text(a).replace(/‌/g,' ');
+      // A conflicting visible representation must still stop the write.
+      if(fields.length)for(const code of visibleCodes)if(!cs.includes(code))cs.push(code);
+      const times=[...digits(bodyText.split('زمان ثبت نوبت')[0]).matchAll(/(?:^|[^\d])([01]?\d|2[0-3])\s*:\s*([0-5]\d)(?!\d)/g)].map(m=>m[1].padStart(2,'0')+':'+m[2]);
+      const body=bodyText.replace(/‌/g,' ');
       const explicit=[...new Set([...body.matchAll(/(?:^|\n)\s*وضعیت\s*[:：]\s*([^\n]{1,80})/g)].map(m=>m[1].trim()).filter(Boolean))];
       const statuses=explicit.length?explicit:[...new Set(body.match(/ویزیت شده|غایب در مطب|کنسل شده|لغو شده|در انتظار|رزرو شده/g)||[])];
       const practitioners=[...body.matchAll(/(?:^|\n)\s*(?:(درمانگر|پزشک)\s*[:：]?\s*|assignment_ind\s+)([^\n]+)/g)];
@@ -65,7 +89,7 @@ TIMELINE_JS = r"""(root,mark)=>{
       const roles=new Set(practitioners.map(m=>m[1]).filter(Boolean));
       const timing=digits(body.split('زمان ثبت نوبت')[0]);
       const range=timing.match(/([01]?\d|2[0-3]):([0-5]\d)\s*(?:تا|–|-)\s*([01]?\d|2[0-3]):([0-5]\d)/);
-      return {index:i,code:cs.length===1?cs[0]:'',time:range?range[1].padStart(2,'0')+':'+range[2]:[...new Set(times)].length===1?times[0]:'',codeCount:cs.length,codeRepresentations:representations.length,
+      return {index:i,code:cs.length===1?cs[0]:'',time:range?range[1].padStart(2,'0')+':'+range[2]:[...new Set(times)].length===1?times[0]:'',codeCount:cs.length,codeRepresentations:Math.max(representations.length,visibleCodes.length),
        end:range?range[3].padStart(2,'0')+':'+range[4]:null,
        duration:digits(body).match(/مدت(?:\s+نوبت)?\s*[:：]?\s*(\d+)\s*دقیقه/)?.[1]??null,
        practitioner:identities.size===1?names[0]:'',
@@ -106,7 +130,7 @@ TIMELINE_JS = r"""(root,mark)=>{
     return {index:i,controlCount:buttons.length,title:titles.length===1?text(titles[0]).trim():'',
       explicitDates:[...new Set(dates(text(f)))],explicitCodes:codes(text(f))};
    });
-   return {index,date:ds.length===1?ds[0]:'',appointments:appts,paymentCount:paymentBlocks.length,
+   return {index,date:ds.length===1?ds[0]:'',dateCandidates:ds,appointments:appts,paymentCount:paymentBlocks.length,
       paymentConflicts:paymentBlocks.filter(e=>/(?:^|\n)\s*(?:وضعیت|درمانگر|پزشک|خدمات ارائه شده)\s*[:：]/.test(text(e))).length,
       misclassifiedPayments:paymentBlocks.filter(e=>e.matches('.ehr-appointment-block')).length,records,forms,structureError:false};
  });
@@ -146,6 +170,33 @@ def classify(snapshot, history=()):
     if not snapshot.get("allSelected") or snapshot.get("pending"):
         return {"ready": False, "issues": ["timeline_not_ready"], "items": []}
     cards = snapshot["cards"]
+    # Independent history may corroborate a missing presentation field,
+    # but never override a contradictory or malformed source date.
+    history_dates = defaultdict(list)
+    for event in history:
+        code = event.get("appointment_code")
+        if (code and not payment_card(event) and not standalone_goods_event(event)
+                and not event.get("appointment_code_conflict")):
+            history_dates[code].append(normalize_jalali_date(event.get("date_jalali")))
+    corroborated = []
+    resolved = []
+    for card in cards:
+        candidate = dict(card)
+        appts = card.get("appointments", [])
+        if (not card.get("date") and not card.get("dateCandidates") and
+                not card.get("structureError") and appts):
+            codes = [a.get("code") for a in appts]
+            if (all(a.get("codeCount")==1 and a.get("code") for a in appts)
+                    and len(set(codes))==len(codes)
+                    and all(len(history_dates[c])==1 and history_dates[c][0] for c in codes)):
+                observed = {history_dates[c][0] for c in codes}
+                if len(observed)==1:
+                    candidate["date"] = observed.pop()
+                    corroborated.append({"reason":"date_corroborated_by_history_code",
+                                         "card_type":"appointment","card":card["index"]+1,
+                                         "card_count":len(appts)})
+        resolved.append(candidate)
+    cards = resolved
     issues = set()
     if not cards and not snapshot.get("emptyConfirmed"):
         issues.add("timeline_empty_unconfirmed")
@@ -181,7 +232,7 @@ def classify(snapshot, history=()):
         return matches[0] if len(matches) == 1 else ""
 
     items, appointments, seen, forms = [], [], {}, []
-    details, observations = [], []
+    details, observations = [], list(corroborated)
     for card in cards:
         date = card["date"]
         valid = bool(normalize_jalali_date(date)) and not card["structureError"]
@@ -202,6 +253,7 @@ def classify(snapshot, history=()):
             reason = None
             if appointment["codeCount"] > 1: reason = "multiple_codes_in_block"
             elif not code or appointment["codeCount"] != 1: reason = "missing_appointment_code"
+            elif len(card.get("dateCandidates",[])) > 1: reason = "multiple_dates_in_card"
             elif not normalize_jalali_date(date): reason = "missing_appointment_date"
             elif code in seen: reason = "duplicate_code_same_date" if seen[code] == date else "duplicate_code_different_date"
             if appointment.get("codeRepresentations", 0) > 1 and appointment["codeCount"] == 1:
@@ -400,6 +452,8 @@ def merge_appointments(history, timeline):
             if event.get("appointment_code_conflict"):
                 raise AppointmentReview("appointment_identity_conflict", reason="multiple_codes_in_block",
                                         section=section, card_type=event.get("card_type", "appointment"), code_count=2)
+            if section == "history" and standalone_goods_event(event):
+                continue
             if payment_card(event):
                 if any(event.get(k) for k in ("status", "practitioner", "service_items", "goods_items")):
                     raise AppointmentReview("appointment_identity_conflict", reason="payment_card_appointment_evidence",
@@ -441,4 +495,17 @@ def merge_appointments(history, timeline):
                             raise AppointmentReview("appointment_evidence_conflict", reason="appointment_field_mismatch",
                                                     section=section, appointment_code=code, date=date, field=key)
                     item[key] = value
+    for event in history:
+        if standalone_goods_event(event):
+            code = event.get("appointment_code") or ""
+            if code and code not in appointments:
+                raise AppointmentReview("appointment_identity_conflict", reason="goods_sale_code_unmapped",
+                                        section="history", card_type=event.get("card_type", "sale"))
     return list(appointments.values())
+
+
+def goods_sales_from_history(history):
+    fields = ("date_jalali", "appointment_code", "goods_items",
+              "verified_service_charge_toman", "verified_goods_charge_toman")
+    return [{k: event[k] for k in fields if k in event}
+            for event in history if standalone_goods_event(event)]

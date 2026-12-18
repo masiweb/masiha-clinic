@@ -35,7 +35,7 @@ if [[ ! -v MASIHA_APT_UPDATED ]]; then
 elif [[ $MASIHA_APT_UPDATED != 1 ]]; then
   apt-get update
 fi
-apt-get install -y python3 python3-venv python3-pip xvfb xauth x11-utils x11vnc novnc websockify ca-certificates curl iproute2 \
+apt-get install -y sudo python3 python3-venv python3-pip xvfb xauth x11-utils x11vnc novnc websockify ca-certificates curl iproute2 \
   fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable \
   fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf \
   libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
@@ -53,6 +53,12 @@ install -d -m 700 -o www-data -g www-data /var/lib/masiha-clinic/importer /var/l
 for unit in masiha-browser-display.service masiha-manual-browser.service masiha-browser-vnc.service masiha-browser-web.service masiha-importer.service masiha-importer.timer; do
   install -m 644 "$ROOT/deploy/systemd/$unit" "/etc/systemd/system/$unit"
 done
+# Allow the clinic admin UI to enable exactly the importer timer, without a password.
+timer_sudoers=$(mktemp)
+printf '%s\n' 'www-data ALL=(root) NOPASSWD: /usr/bin/systemctl enable --now masiha-importer.timer' > "$timer_sudoers"
+/usr/sbin/visudo -cf "$timer_sudoers"
+install -o root -g root -m 0440 "$timer_sudoers" /etc/sudoers.d/masiha-importer-timer
+rm -f "$timer_sudoers"
 systemctl daemon-reload
 systemctl enable --now masiha-browser-display.service masiha-manual-browser.service masiha-browser-vnc.service masiha-browser-web.service
 python3 "$ROOT/deploy/check-runtime.py"

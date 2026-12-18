@@ -313,6 +313,87 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
  return $session;
 }
 
+function timelineInventoryItem(array $item): int {
+ $name=trim((string)($item['name']??''));
+ $quantity=$item['quantity']??null;
+ if($name==='' || mb_strlen($name)>255)
+  throw new TimelineReview('goods_mapping_review',null,['reason'=>'goods_name_unconfirmed','stage'=>'record']);
+ if(!is_numeric($quantity) || (float)$quantity<=0 || (float)$quantity>99999999999)
+  throw new TimelineReview('goods_mapping_review',null,['reason'=>'goods_quantity_unconfirmed','stage'=>'record']);
+ $key=importSourceKey($name);
+ $sourceId=importCatalogId('import_source_goods',$name);
+ // Prefer the mapped source catalog; verify a name match cannot point to a
+ // different source item. Historical imports never set an inferred retail price.
+ $mapped=q("SELECT DISTINCT i.id,i.source_good_id FROM inventory_items i
+     JOIN import_source_goods g ON g.id=i.source_good_id
+     WHERE g.normalized_key=? FOR UPDATE",[$key])->fetchAll();
+ $named=q('SELECT id,source_good_id FROM inventory_items WHERE name=? FOR UPDATE',[$name])->fetchAll();
+ $choices=[];
+ foreach([...$mapped,...$named] as $choice)$choices[(int)$choice['id']]=$choice;
+ if(!$choices){
+  foreach(q('SELECT id,name,source_good_id FROM inventory_items')->fetchAll() as $choice)
+   if(importSourceKey($choice['name'])===$key)$choices[(int)$choice['id']]=$choice;
+ }
+ if(count($choices)>1)
+  throw new TimelineReview('goods_mapping_review',null,['reason'=>'goods_catalog_ambiguous','stage'=>'record','candidate_count'=>count($choices)]);
+ if(!$choices){
+  q("INSERT INTO inventory_items(name,unit,sale_price_toman,active,source_good_id) VALUES(?,'عدد',0,1,?)",[$name,$sourceId]);
+  return timelineLastId();
+ }
+ $choice=reset($choices);
+ $id=(int)$choice['id'];
+ if($choice['source_good_id']){
+  $mappedKey=q('SELECT normalized_key FROM import_source_goods WHERE id=?',[$choice['source_good_id']])->fetchColumn();
+  if($mappedKey!==$key)
+   throw new TimelineReview('goods_mapping_review',null,['reason'=>'goods_source_mapping_conflict','stage'=>'record']);
+ }else q('UPDATE inventory_items SET source_good_id=? WHERE id=? AND source_good_id IS NULL',[$sourceId,$id]);
+ return $id;
+}
+
+function timelineGoodsSaleAssociation(array $sale,array $sessions): array {
+ $sourceCode=(string)($sale['appointment_code']??'');
+ $code=$sourceCode;
+ $session=$sessions[$code]??null;
+ if($code!=='')
+  timelineRequire((bool)$session,'goods_sale_appointment_unconfirmed');
+ else foreach($sessions as $candidateCode=>$candidate){
+  if($session===null || [$candidate['starts_at'],(int)$candidate['id']]>[$session['starts_at'],(int)$session['id']]){
+   $session=$candidate;
+   $code=(string)$candidateCode;
+  }
+ }
+ $rawDate=trim((string)($sale['date_jalali']??''));
+ $date=$rawDate!==''?MasihaJalali::fromPersianDate($rawDate):null;
+ if($rawDate!=='')timelineRequire((bool)$date,'goods_sale_date_unconfirmed');
+ return [$code,$session,$date,$sourceCode];
+}
+
+function timelineStandaloneGoods(array $sales,array $sessions,int $recordId,int $pid):void{
+ $counts=[];
+ foreach($sales as $sale){
+  [$code,$session,$date,$sourceCode]=timelineGoodsSaleAssociation($sale,$sessions);
+  foreach($sale['goods_items']??[] as $item){
+   $id=timelineInventoryItem($item);
+   $qty=(float)$item['quantity'];$amount=$item['amount_toman']??null;
+   timelineRequire($amount===null || (is_int($amount)&&$amount>=0),'goods_amount_unconfirmed');
+   $base=timelineHash([$recordId,'standalone_goods',$sourceCode,$date,$id,$qty,$amount]);
+   $request=substr(timelineHash([$base,$counts[$base]=($counts[$base]??0)+1]),0,32);
+   $old=q("SELECT id,pid,session_id,appointment_code,quantity_delta,total_toman,occurred_on,affects_stock FROM inventory_movements WHERE request_key=? FOR UPDATE",[$request])->fetch();
+   if($old){
+    timelineRequire((int)$old['pid']===$pid && (int)$old['session_id']===(int)($session['id']??0) &&
+     $old['appointment_code']===$code && (float)$old['quantity_delta']===-$qty &&
+     ($old['total_toman']===null?null:(int)$old['total_toman'])===$amount &&
+     $old['occurred_on']===$date && !(int)$old['affects_stock'],'goods_reconciliation_review');
+    continue;
+   }
+   q("INSERT INTO inventory_movements(item_id,pid,session_id,source_record_id,appointment_code,movement_type,
+     quantity_delta,total_toman,occurred_on,affects_stock,request_key,note)
+     VALUES(?,?,?,?,?,'historical_usage',?,?,?,0,?,?)",[$id,$pid,$session['id']??null,$recordId,$code,-$qty,$amount,$date,$request,
+       $sourceCode!==''?'فروش کالا با کد نوبت منبع':($session?'فروش بدون نوبت؛ انتساب به آخرین نوبت':'فروش مستقل بدون نوبت')]);
+  }
+ }
+}
+
 function timelineItems(array $event,array $session,int $recordId,int $pid): void {
  $date=substr($session['starts_at'],0,10);
  $id=(int)$session['id'];
@@ -325,20 +406,20 @@ function timelineItems(array $event,array $session,int $recordId,int $pid): void
      ON DUPLICATE KEY UPDATE item_key=VALUES(item_key)',[$id,$key,$service['id'],$item['amount_toman']??null]);
  }
  foreach ($event['goods_items']??[] as $item) {
-  $items=q('SELECT id FROM inventory_items WHERE name=?',[$item['name']])->fetchAll(PDO::FETCH_COLUMN);
-  timelineRequire(count($items)===1 && (float)$item['quantity']>0,'goods_mapping_review');
+  $itemId=timelineInventoryItem($item);
   $amount=$item['amount_toman']??null;
+  timelineRequire($amount===null || (is_int($amount)&&$amount>=0),'goods_amount_unconfirmed');
   $legacy=q("SELECT id,session_id,quantity_delta,total_toman,occurred_on,affects_stock FROM inventory_movements
      WHERE source_record_id=? AND appointment_code=? AND item_id=? AND movement_type='historical_usage' ORDER BY id FOR UPDATE",
-     [$recordId,$event['code'],$items[0]])->fetchAll();
-  $itemIdentity='goods:'.$items[0];
+     [$recordId,$event['code'],$itemId])->fetchAll();
+  $itemIdentity='goods:'.$itemId;
   $position=$counts[$itemIdentity]??0;
   $counts[$itemIdentity]=$position+1;
   $native=q("SELECT m.quantity_delta,m.total_toman,m.occurred_on
      FROM inventory_movements m WHERE m.session_id=? AND m.item_id=? AND m.movement_type<>'historical_usage'
       AND m.quantity_delta<0 AND m.reversal_of IS NULL AND NOT EXISTS (
        SELECT 1 FROM inventory_movements reverse_m WHERE reverse_m.reversal_of=m.id)
-     ORDER BY m.id FOR UPDATE",[$id,$items[0]])->fetchAll();
+     ORDER BY m.id FOR UPDATE",[$id,$itemId])->fetchAll();
   if ($native) {
    timelineRequire(!$legacy && count($native)===1 && !$position &&
      $native[0]['occurred_on']===$date && (float)$native[0]['quantity_delta']===-(float)$item['quantity'] &&
@@ -358,11 +439,103 @@ function timelineItems(array $event,array $session,int $recordId,int $pid): void
   $old=q('SELECT id FROM inventory_movements WHERE request_key=? FOR UPDATE',[$request])->fetchColumn();
   if (!$old) q("INSERT INTO inventory_movements(item_id,pid,session_id,source_record_id,appointment_code,movement_type,
     quantity_delta,total_toman,occurred_on,affects_stock,request_key)
-    VALUES(?,?,?,?,?,'historical_usage',?,?,?,0,?)",[$items[0],$pid,$id,$recordId,$event['code'],-$item['quantity'],$amount,$date,$request]);
+    VALUES(?,?,?,?,?,'historical_usage',?,?,?,0,?)",[$itemId,$pid,$id,$recordId,$event['code'],-$item['quantity'],$amount,$date,$request]);
  }
 }
 
-function timelineFinance(array $transactions,array $snapshot,array $sessions,int $pid,int $recordId,int $actor,array $events=[]): string {
+// Allow new source appointments, without changing or removing an existing
+// mapped appointment's items. Compare actual stored multisets rather than
+// rejecting every new source hash. Native/stock-affecting movements remain protected.
+function timelineItemMultiset(array $items):array {
+ $counts=[];
+ foreach($items as $item){$key=timelineHash($item);$counts[$key]=($counts[$key]??0)+1;}
+ ksort($counts,SORT_STRING);
+ return $counts;
+}
+
+function timelineDuplicateGoodsPlan(array $groups):array {
+ $plan=[];$used=[];
+ foreach($groups as $code=>$group){
+  if(timelineItemMultiset($group['expected'])===timelineItemMultiset($group['stored']))continue;
+  $matches=[];
+  if(!$group['expected'] && $group['stored'] && $group['safe']){
+   foreach($groups as $otherCode=>$other){
+    if((string)$otherCode===(string)$code)continue;
+    if($other['expected'] && $other['safe'] &&
+       timelineItemMultiset($other['expected'])===timelineItemMultiset($group['stored']) &&
+       timelineItemMultiset($other['stored'])===timelineItemMultiset($other['expected']))$matches[]=$otherCode;
+   }
+  }
+  timelineAppointmentRequire(count($matches)===1 && !isset($used[$matches[0]??'']),'existing_goods_mismatch',$group['event'],
+      ['source_count'=>count($group['expected']),'existing_count'=>count($group['stored'])],'appointment_items_reconciliation_review');
+  $other=$groups[$matches[0]];
+  $used[$matches[0]]=true;
+  foreach($group['rows'] as $row)$plan[]=['row'=>$row,'retained_session_id'=>$other['session_id']];
+ }
+ return $plan;
+}
+
+function timelineApplyDuplicateGoodsPlan(array $plan,int $recordId,int $pid,int $actor):void {
+ foreach($plan as $entry){
+  $old=$entry['row'];
+  // Audit the exact imported occurrence inside the same transaction. No priced,
+  // stock-affecting, manually entered, reversed or unmatched rows are removed.
+  $deleted=q("DELETE FROM inventory_movements WHERE id=? AND source_record_id=? AND pid=? AND session_id=?
+     AND appointment_code=? AND movement_type='historical_usage' AND affects_stock=0 AND total_toman IS NULL
+     AND unit_price_toman IS NULL AND reversal_of IS NULL AND request_key=?",
+     [(int)$old['id'],$recordId,$pid,(int)$old['session_id'],$old['appointment_code'],$old['request_key']]);
+  timelineRequire($deleted->rowCount()===1,'goods_reconciliation_review');
+  q("INSERT INTO billing_events(entity_type,entity_id,action,actor_id,reason,details) VALUES('inventory_movement',?,'import_duplicate_reconciled',?,'تطبیق قلم تاریخی تکراری بقراط بدون اثر انبار یا مبلغ',?)",
+     [(int)$old['id'],$actor,json_encode(['removed'=>$old,'retained_session_id'=>$entry['retained_session_id']],JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)]);
+ }
+}
+
+function timelineAssertReplayItems(array $appointments,array $goodsSales,int $recordId,int $pid):array{
+ timelineRequire(!$goodsSales,'appointment_items_reconciliation_review');
+ $source=[];
+ foreach($appointments as $event)$source[(string)$event['code']]=$event;
+ $mapped=q('SELECT appointment_code,session_id,pid,source_date FROM boghrat_appointment_identity WHERE record_id=? FOR UPDATE',[$recordId])->fetchAll();
+ $mappedSessions=[];$goodsGroups=[];
+ foreach($mapped as $row){
+  $code=(string)$row['appointment_code'];$id=(int)$row['session_id'];
+  timelineRequire((int)$row['pid']===$pid && isset($source[$code]),'appointment_items_reconciliation_review');
+  $mappedSessions[$id]=true;
+  $event=$source[$code];
+  $expected=[];
+  foreach($event['service_items']??[] as $item)$expected[]=[(int)timelineService($item['name'])['id'],$item['amount_toman']??null];
+  $stored=[];
+  foreach(q('SELECT service_id,amount_toman FROM physio_session_services WHERE session_id=? FOR UPDATE',[$id])->fetchAll() as $item)
+   $stored[]=[(int)$item['service_id'],$item['amount_toman']===null?null:(int)$item['amount_toman']];
+  // An empty previously imported service list can receive the verified source
+  // items; never overwrite existing amounts or remove a manually changed service.
+  $servicesMatch=timelineItemMultiset($expected)===timelineItemMultiset($stored);
+  $sourceOnlyServices=$expected && !$stored && !q("SELECT 1 FROM visit_history_links WHERE session_id=? AND decision='native' LIMIT 1",[$id])->fetchColumn();
+  timelineAppointmentRequire($servicesMatch || $sourceOnlyServices,'existing_services_mismatch',$event,['source_count'=>count($expected),'existing_count'=>count($stored)],'appointment_items_reconciliation_review');
+  $expected=[];
+  foreach($event['goods_items']??[] as $item)$expected[]=[timelineInventoryItem($item),(float)$item['quantity'],$item['amount_toman']??null];
+  $stored=[];$rows=[];$safe=true;
+  foreach(q("SELECT m.* FROM inventory_movements m
+     WHERE session_id=? AND quantity_delta<0 AND reversal_of IS NULL AND NOT EXISTS
+       (SELECT 1 FROM inventory_movements r WHERE r.reversal_of=m.id) FOR UPDATE",[$id])->fetchAll() as $item){
+   if($item['movement_type']==='historical_usage')
+    timelineRequire((int)$item['source_record_id']===$recordId && !(int)$item['affects_stock'],'goods_reconciliation_review');
+   $stored[]=[(int)$item['item_id'],-(float)$item['quantity_delta'],$item['total_toman']===null?null:(int)$item['total_toman']];
+   $rows[]=$item;
+   $safe=$safe && $item['movement_type']==='historical_usage' && (int)$item['source_record_id']===$recordId &&
+      (int)$item['pid']===$pid && (int)$item['session_id']===$id && $item['appointment_code']===$code &&
+      $item['occurred_on']===$row['source_date'] && !(int)$item['affects_stock'] &&
+      $item['total_toman']===null && $item['unit_price_toman']===null && $item['reversal_of']===null &&
+      preg_match('/^[a-f0-9]{32}$/D',(string)$item['request_key'])===1;
+  }
+  $goodsGroups[$code]=['expected'=>$expected,'stored'=>$stored,'rows'=>$rows,'safe'=>$safe,'event'=>$event,'session_id'=>$id];
+ }
+ // A standalone or unmapped historical movement needs its own reconciliation.
+ foreach(q("SELECT session_id,affects_stock,movement_type FROM inventory_movements WHERE source_record_id=? FOR UPDATE",[$recordId])->fetchAll() as $item)
+  timelineRequire(isset($mappedSessions[(int)$item['session_id']]) && !(int)$item['affects_stock'] && $item['movement_type']==='historical_usage','appointment_items_reconciliation_review');
+ return timelineDuplicateGoodsPlan($goodsGroups);
+}
+
+function timelineFinance(array $transactions,array $snapshot,array $sessions,int $pid,int $recordId,int $actor,array $events=[],bool $allowAppend=false): string {
  $postings=[];$totals=['service_charge'=>0,'discount'=>0,'payment'=>0,'refund'=>0];
  foreach ($transactions as $tx) {
   if (!empty($tx['is_snapshot'])) continue;
@@ -389,9 +562,13 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
    $date=substr($max,0,10);
   }
   timelineFinanceRequire((bool)$date,'finance_transaction_date');
-  $session=$sessions[$code]??null;
-  timelineFinanceRequire(($session && (in_array($type,['payment','refund'],true) || substr($session['starts_at'],0,10)===$date)) ||
-    ($code==='' && in_array($type,['payment','refund','discount'],true)),'finance_allocation_appointment');
+  $goodsSale=($tx['goods_sale']??false)===true && $type==='service_charge';
+  if($goodsSale){
+   [$code,$session,$saleDate]=timelineGoodsSaleAssociation($tx,$sessions);
+   timelineFinanceRequire($saleDate===$date,'finance_goods_sale_date');
+  }else $session=$sessions[$code]??null;
+  timelineFinanceRequire(($session && ($goodsSale || in_array($type,['payment','refund'],true) || substr($session['starts_at'],0,10)===$date)) ||
+    ($code==='' && ($goodsSale || in_array($type,['payment','refund','discount'],true))),'finance_allocation_appointment');
   $postings[]=[$type,$code,$date,$amount,mb_substr(trim($tx['method']??''),0,100)];
   $totals[$type]+=$amount;
  }
@@ -410,7 +587,8 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   $sourceCounts[$key]--;
  }
  $applied=q('SELECT finance_hash FROM boghrat_timeline_patients WHERE record_id=?',[$recordId])->fetchColumn();
- if ($applied!==false) timelineFinanceRequire(hash_equals($applied,$fingerprint),'finance_replay_fingerprint');
+ $append=$applied!==false && !hash_equals($applied,$fingerprint);
+ if($append)timelineFinanceRequire($allowAppend,'finance_replay_fingerprint');
  $opening=q("SELECT * FROM patient_account_ledger WHERE pid=? AND entry_type='opening_balance' AND voided=0 FOR UPDATE",[$pid])->fetchAll();
  $snapshotBalance=isset($snapshot['difference_toman'])?-(int)$snapshot['difference_toman']:null;
  timelineFinanceRequire(count($opening)<=1,'finance_opening_multiple');
@@ -421,6 +599,7 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   $openingBalance=(int)$row['debit_toman']-(int)$row['credit_toman'];
  }
  if (!$postings) {
+  timelineFinanceRequire(!$append,'finance_replay_removed_postings');
   if (($snapshotBalance??0)!==0 || ($openingBalance??0)!==0)
    timelineFinanceRequire(isset($openingBalance) && $openingBalance===$snapshotBalance,'finance_opening_balance');
   foreach (['payments_toman','refunds_toman','discounts_toman','service_revenue_toman','goods_revenue_toman'] as $field)
@@ -445,23 +624,37 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
  foreach (['payment'=>'payments_toman','refund'=>'refunds_toman','discount'=>'discounts_toman'] as $type=>$field)
   if (isset($snapshot[$field])) timelineFinanceRequire((int)$snapshot[$field]===$totals[$type],'finance_snapshot_total');
  timelineFinanceRequire($snapshotBalance===null || $snapshotBalance===$balance,'finance_snapshot_balance');
- if ($applied!==false) return $fingerprint;
+ if ($applied!==false && !$append) return $fingerprint;
  timelineFinanceRequire(!$opening,'finance_opening_ledger_conflict');
- $bills=[];$receipts=[];$dates=[];$standaloneDiscounts=[];
+ $bills=[];$receipts=[];$dates=[];$standaloneDiscounts=[];$standaloneCharges=[];
  foreach ($postings as [$type,$code,$date,$amount,$method]) {
   $dates[$date]=true;
   if ($type==='discount' && $code==='') {
    // A dated general discount is a credit to the patient account, not
    // a payment or a fabricated visit. Preserve each occurrence.
    $standaloneDiscounts[]=[$date,$amount,$method];
+  } elseif ($type==='service_charge' && $code==='') {
+   $standaloneCharges[]=[$date,$amount,$method];
   } elseif ($type==='service_charge'||$type==='discount') {
    $bills[$code][$type]=($bills[$code][$type]??0)+$amount;
   } else $receipts[]=[$code,$date,$type==='refund'?-$amount:$amount,$method];
  }
+ // Existing source bills must remain present with identical amounts.
+ if($append){
+  foreach(q('SELECT a.appointment_code,b.base_toman,b.discount_toman,b.net_toman FROM boghrat_appointment_identity a
+       JOIN physio_sessions s ON s.id=a.session_id JOIN episode_billing b ON b.episode_id=s.episode_id
+       WHERE a.record_id=? FOR UPDATE',[$recordId])->fetchAll() as $old){
+   $bill=$bills[(string)$old['appointment_code']]??null;
+   $base=$bill['service_charge']??0;$discount=$bill['discount']??0;
+   timelineFinanceRequire($bill!==null && (int)$old['base_toman']===$base &&
+      (int)$old['discount_toman']===$discount && (int)$old['net_toman']===$base-$discount,'finance_existing_charge');
+  }
+ }
+ $expectedLedger=[];
  $discountCounts=[];
  foreach($standaloneDiscounts as [$date,$amount,$method]){
   $base=timelineHash([$date,$amount,$method]);
-  $key='boghrat-discount:'.$recordId.':'.timelineHash([$base,$discountCounts[$base]=($discountCounts[$base]??0)+1]);
+  $key='boghrat-discount:'.$recordId.':'.timelineHash([$base,$discountCounts[$base]=($discountCounts[$base]??0)+1]);$expectedLedger[$key]=true;
   $old=q('SELECT pid,source_record_id,source_system,entry_type,entry_date,debit_toman,credit_toman,voided FROM patient_account_ledger WHERE entry_key=? FOR UPDATE',[$key])->fetch();
   if($old){
    timelineFinanceRequire((int)$old['pid']===$pid && (int)$old['source_record_id']===$recordId &&
@@ -472,6 +665,20 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
      VALUES(?,?,'discount',0,?,'تخفیف بقراط بدون نوبت','boghrat',?,?,?)",[$pid,$date,$amount,$recordId,$key,$actor]);
   }
  }
+ $chargeCounts=[];
+ foreach($standaloneCharges as [$date,$amount,$method]){
+  $base=timelineHash([$date,$amount,$method]);
+  $key='boghrat-goods-charge:'.$recordId.':'.timelineHash([$base,$chargeCounts[$base]=($chargeCounts[$base]??0)+1]);$expectedLedger[$key]=true;
+  $old=q('SELECT pid,source_record_id,source_system,entry_type,entry_date,debit_toman,credit_toman,voided FROM patient_account_ledger WHERE entry_key=? FOR UPDATE',[$key])->fetch();
+  if($old){
+   timelineFinanceRequire((int)$old['pid']===$pid && (int)$old['source_record_id']===$recordId &&
+    $old['source_system']==='boghrat' && $old['entry_type']==='charge' && $old['entry_date']===$date &&
+    (int)$old['debit_toman']===$amount && (int)$old['credit_toman']===0 && !(int)$old['voided'],'finance_existing_goods_charge');
+  }else q("INSERT INTO patient_account_ledger(pid,entry_date,entry_type,debit_toman,credit_toman,reference,source_system,source_record_id,entry_key,created_by)
+     VALUES(?,?,'charge',?,0,'فروش کالا بقراط بدون نوبت','boghrat',?,?,?)",[$pid,$date,$amount,$recordId,$key,$actor]);
+ }
+ if($append)foreach(q("SELECT entry_key FROM patient_account_ledger WHERE source_record_id=? AND source_system='boghrat' FOR UPDATE",[$recordId])->fetchAll() as $old)
+  timelineFinanceRequire(isset($expectedLedger[$old['entry_key']]),'finance_replay_removed_ledger_entry');
  foreach ($bills as $code=>$bill) {
   $session=$sessions[$code];
   $episode=(int)$session['episode_id'];
@@ -492,11 +699,30 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
  $native=q("SELECT p.*,DATE(p.created_at) payment_date FROM physio_payments p JOIN physio_episodes e ON e.id=p.episode_id
      WHERE e.pid=? AND p.voided=0 AND DATE(p.created_at) BETWEEN ? AND ? FOR UPDATE",
      [$pid,min(array_keys($dates)),max(array_keys($dates))])->fetchAll();
+ $priorPayments=[];
+ if($append){
+  foreach(q('SELECT n.transaction_key,p.*,DATE(p.created_at) payment_date,e.pid,
+     (SELECT COUNT(*) FROM physio_sessions s WHERE s.episode_id=p.episode_id) session_count
+     FROM boghrat_native_payments n JOIN physio_payments p ON p.id=n.payment_id
+     JOIN physio_episodes e ON e.id=p.episode_id WHERE n.record_id=? FOR UPDATE',[$recordId])->fetchAll() as $old){
+   $priorPayments[$old['transaction_key']]=$old;
+   // A previous mapped receipt must not be used to satisfy a new occurrence.
+   $native=array_filter($native,fn($p)=>(int)$p['id']!==(int)$old['id']);
+  }
+ }
  $counts=[];
  foreach ($receipts as [$code,$date,$amount,$method]) {
   $episode=(int)($sessions[$code]['episode_id']??0);
   $base=timelineHash([$code,$date,$amount,$method]);
   $key=timelineHash([$base,$counts[$base]=($counts[$base]??0)+1]);
+  if(isset($priorPayments[$key])){
+   $old=$priorPayments[$key];
+   timelineFinanceRequire((int)$old['pid']===$pid && !(int)$old['voided'] &&
+      (int)$old['amount_toman']===$amount && $old['reference']===$method && $old['payment_date']===$date &&
+      ($episode?(int)$old['episode_id']===$episode:(int)$old['session_count']===0),'finance_existing_payment');
+   unset($priorPayments[$key]);
+   continue;
+  }
   $matches=array_values(array_filter($native,fn($p)=>$p['payment_date']===$date && (int)$p['amount_toman']===$amount
     && $episode===(int)$p['episode_id'] && $method!=='' && $method===$p['reference']));
   if ($matches) {
@@ -513,6 +739,7 @@ function timelineFinance(array $transactions,array $snapshot,array $sessions,int
   q('INSERT INTO boghrat_native_payments(record_id,transaction_key,payment_id) VALUES(?,?,?)',[$recordId,$key,$payment]);
  }
  // Unmatched native entries inside the source window require review before replacing an opening.
+ timelineFinanceRequire(!$priorPayments,'finance_replay_removed_payment');
  timelineFinanceRequire(!$native,'finance_existing_ledger');
  return $fingerprint;
 }
@@ -820,10 +1047,16 @@ function timelineSave(array $input,int $runId): array {
     $known[]=$event;
    else $new[]=$event;
   }
+  $goodsSales=$input['goods_sales']??[];
+  foreach($goodsSales as $sale)$withItems[]=['standalone_goods',timelineHash($sale)];
   sort($withItems,SORT_REGULAR);
   $itemsHash=timelineHash($withItems);
   $oldHash=q('SELECT items_hash FROM boghrat_timeline_patients WHERE record_id=?',[$recordId])->fetchColumn();
-  timelineRequire($oldHash===false || hash_equals($oldHash,$itemsHash),'appointment_items_reconciliation_review');
+  $duplicateGoods=[];
+  if($oldHash!==false && !hash_equals($oldHash,$itemsHash)){
+   timelineRequire($idMode,'appointment_items_reconciliation_review');
+   $duplicateGoods=timelineAssertReplayItems($input['appointments'],$goodsSales,$recordId,$pid);
+  }
   $allocated=[];
   foreach($input['transactions'] as $tx)
    if(empty($tx['is_snapshot']) && (string)$tx['appointment_code']!=='')
@@ -846,7 +1079,9 @@ function timelineSave(array $input,int $runId): array {
     $sessions[$code]=timelineSession($event,$recordId,$pid,$run,$connection['clinic_name']);
     timelineItems($event,$sessions[$code],$recordId,$pid);
    }
-   $finance=timelineFinance($input['transactions'],$input['snapshot'],$sessions,$pid,$recordId,(int)$run['created_by'],$input['appointments']);
+   timelineStandaloneGoods($goodsSales,$sessions,$recordId,$pid);
+   $finance=timelineFinance($input['transactions'],$input['snapshot'],$sessions,$pid,$recordId,(int)$run['created_by'],[...$input['appointments'],...$goodsSales],$idMode);
+   timelineApplyDuplicateGoodsPlan($duplicateGoods,$recordId,$pid,(int)$run['created_by']);
   } catch(TimelineReview $exception){
    if($exception->diagnostic===null)throw $exception;
    $diagnostic=$exception->diagnostic;
@@ -872,7 +1107,7 @@ function timelineSave(array $input,int $runId): array {
    $ref=timelineQueueFinance($run,$identity,$recordId,$pid,$diagnostic,(int)$entry['id'],!empty($input['revisit']),is_array($input['history_finance_detail']??null)?$input['history_finance_detail']:[]);
   }else{
    q('INSERT INTO boghrat_timeline_patients(record_id,pid,items_hash,finance_hash) VALUES(?,?,?,?)
-     ON DUPLICATE KEY UPDATE record_id=VALUES(record_id)',[$recordId,$pid,$itemsHash,$finance]);
+     ON DUPLICATE KEY UPDATE items_hash=VALUES(items_hash),finance_hash=VALUES(finance_hash)',[$recordId,$pid,$itemsHash,$finance]);
    if($case && $case['status']==='retry_requested')
     q("UPDATE import_finance_reviews SET status='resolved',resolved_at=NOW(6),run_id=?,page_no=?,row_no=?
       WHERE case_ref=?",[$runId,$identity['page'],$identity['row'],$case['case_ref']]);

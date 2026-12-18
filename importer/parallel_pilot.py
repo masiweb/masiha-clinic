@@ -28,6 +28,24 @@ def target_id(page):
     try:return session.send('Target.getTargetInfo')['targetInfo']['targetId']
     finally:session.detach()
 
+def check_worker_tab_capacity(context, owners, slot, cap, replacing=None):
+    # The browser can contain unrelated/manual tabs and protected source readers.
+    # Limit only live targets owned by this generation; never close foreign tabs.
+    live={}
+    for candidate in context.pages:
+        if candidate.is_closed():continue
+        try: token=target_id(candidate)
+        except Exception:
+            if candidate.is_closed():continue
+            raise
+        if token in owners:live[token]=owners[token]
+    own=[token for token, owner in live.items() if owner==slot]
+    if replacing is not None:
+        if own!=[replacing] or len(live)>cap:
+            raise w.Stop('browser_tab_owner_unconfirmed','blocked')
+    elif own or len(live)>=cap:
+        raise w.Stop('browser_tab_owner_unconfirmed','blocked')
+
 PAGE_GUARD=100000
 
 # Only known temporary infrastructure and list consistency failures are
@@ -53,11 +71,18 @@ def defer_generation(code):
     if not result.get('stop'):
         print('Parallel deferred recovery: code='+code+' delay_seconds='+str(result['delay_seconds']),flush=True)
 
-def initial_plan(count,tabs):
-    if not 0<=count<=100000 or not 1<=tabs<=5:
+def requested_workers(count,tabs):
+    if not 0<=count<=100000 or tabs<1:
         raise ValueError('parallel_bounds')
-    workers=min(tabs,(count+9)//10) if count else tabs
-    return [(n,0,10) for n in range(1,workers+1)]
+    return min(tabs,(count+9)//10 if count else PAGE_GUARD)
+
+def initial_plan(count,tabs):
+    return [(n,0,10) for n in range(1,requested_workers(count,tabs)+1)]
+
+def memory_limited_workers(requested,available):
+    # Conservative admission estimate, not a configured tab ceiling.
+    # Preserve 512 MiB for the host and budget 256 MiB per worker.
+    return min(requested,max(0,(available-512*1024**2)//(256*1024**2)))
 
 def initial_schedule(count,workers):
     return {'phase':'extract','next_page':workers+1,'admit_next':1,
@@ -233,11 +258,11 @@ def page_worker(slot, first, existing, tasks, lock, startup, ready, claims, atte
                                         raise w.Stop('recovery_popup_requires_review','blocked')
                                     w.assert_safe_tab_replacement(page)
                                     old_page=page
-                                    if len(context.pages)>=int(c.get('_parallel_tab_cap',workers))+1:raise w.Stop('stale_tabs_need_manual_close','blocked')
+                                    check_worker_tab_capacity(context,owners,slot,workers,replacing=target_id(old_page))
                                     page=context.new_page()
                                 replace_owned=False
                                 if page is None or page.is_closed():
-                                    if len(context.pages)>=int(c.get('_parallel_tab_cap',workers))+1:raise w.Stop('stale_tabs_need_manual_close','blocked')
+                                    check_worker_tab_capacity(context,owners,slot,workers)
                                     page=context.new_page()
                                 target=target_id(page)
                                 if owners.get(target,slot)!=slot:
@@ -251,7 +276,9 @@ def page_worker(slot, first, existing, tasks, lock, startup, ready, claims, atte
                                     # Do not discard edits or a challenge appearing between checks.
                                     w.visible_block(old_page)
                                     w.assert_safe_tab_replacement(old_page)
+                                    old_token=target_id(old_page)
                                     old_page.close(run_before_unload=False)
+                                    owners.pop(old_token,None)
                                     print(f'Parallel worker={slot} replaced clean browser target',flush=True)
                                 deadline=w.Readiness('reception_page')
                                 deadline.end=time.monotonic()+45
@@ -450,9 +477,8 @@ def main():
     if not cfg.get('source_id_mode'):raise w.Stop('source_id_mode_required','blocked')
     count=int(r['total_limit'])
     tabs=int(cfg.get('parallel_tabs',5))
-    plan=initial_plan(count,tabs)
-    workers=len(plan)
-    print(f'Parallel engine: configured={tabs} workers={workers} target={count}',flush=True)
+    workers=requested_workers(count,tabs)
+    print(f'Parallel engine: configured={tabs} requested_workers={workers} target={count}',flush=True)
     storage=pathlib.Path(cfg['storage'])
     # Credentials remain in the coordinator only, never in worker arguments.
     login_c=cfg['connection']
@@ -530,6 +556,13 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
             if not w._reception_route(fresh) or not w._ready_rows(fresh):
                 raise w.Stop('reception_not_ready','blocked')
             print('Parallel coordinator: reception session verified',flush=True)
+            available=memory_available()
+            capacity=memory_limited_workers(workers,available)
+            if capacity<1:raise w.Stop('memory_guard','blocked')
+            if capacity<workers:
+                print(f'Parallel tab admission: requested={workers} active_workers={capacity} available_mib={available//1048576}',flush=True)
+            workers=capacity
+            print(f'Parallel engine: active_workers={workers}',flush=True)
             pages=[fresh]
             print(f'Parallel engine: replaced {len(old)} old reception tabs',flush=True)
             existing=[target_id(page) for page in pages[:workers]]

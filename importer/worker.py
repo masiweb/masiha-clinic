@@ -30,6 +30,30 @@ def boghrat_host(url):
   pass
  return None
 
+def _dismiss_subscription_notice(page):
+ # Only the observed expiry notice, on the verified reception origin.
+ # Click the visible backdrop itself, never the renewal button or underlying UI.
+ if not _reception_route(page):return False
+ notice=page.locator('div[role="button"]:visible').filter(has=page.locator('.mainEvent .timesUpDscr:visible').filter(has_text=re.compile(r'مدت\s*اعتبار\s*پنل\s*شما')))
+ if not notice.count():return False
+ if notice.count()!=1:raise Stop('subscription_notice_ambiguous','blocked')
+ point=notice.evaluate(r"""root=>{
+  const cards=[...root.querySelectorAll(':scope > .mainEvent')].filter(e=>e.getClientRects().length);
+  if(cards.length!==1||getComputedStyle(root).position!=='fixed')return null;
+  const r=root.getBoundingClientRect();
+  if(r.width<innerWidth*.9||r.height<innerHeight*.9)return null;
+  for(const [x,y] of [[12,12],[innerWidth-12,12],[12,innerHeight-12],[innerWidth-12,innerHeight-12],[24,innerHeight/2]]){
+   if(document.elementFromPoint(x,y)===root)return {x,y};
+  }
+  return null;
+ }""",timeout=2000)
+ if point is None:raise Stop('subscription_notice_backdrop_unconfirmed','blocked')
+ # Playwright's click checks the same backdrop hit target again before clicking.
+ notice.click(position={'x':point['x'],'y':point['y']},timeout=2000)
+ notice.wait_for(state='hidden',timeout=3000)
+ print('Boghrat: subscription expiry notice dismissed',flush=True)
+ return True
+
 def visible_block(page,signing_in=False,allow_default_otp=False):
  host=boghrat_host(page.url)
  text=page.locator('body').all_inner_texts()
@@ -42,9 +66,11 @@ def visible_block(page,signing_in=False,allow_default_otp=False):
     (host=='app.boghrat.com' and (re.match(r'^/(auth|login|sign-in)(/|$)',urlparse(page.url).path) or
      page.locator('input[type="password"]:visible').count()))):
   raise Stop('session_expired','blocked')
+ _dismiss_subscription_notice(page)
  return text
 
 READINESS_SECONDS=10
+HISTORY_TAB_READINESS_SECONDS=30
 PERSONAL_TAB_READINESS_SECONDS=15
 RECEPTION_READINESS_SECONDS=45
 PAGINATION_READINESS_SECONDS=30
@@ -91,7 +117,7 @@ class Readiness:
  def __init__(self,stage,number=None,index=None):
   self.error=ReadinessTimeout(stage,number,index)
   self.name_error=None
-  seconds={'personal_tab':PERSONAL_TAB_READINESS_SECONDS,'reception_page':RECEPTION_READINESS_SECONDS,
+  seconds={'personal_tab':PERSONAL_TAB_READINESS_SECONDS,'history_tab':HISTORY_TAB_READINESS_SECONDS,'reception_page':RECEPTION_READINESS_SECONDS,
            'patient_list_pagination':PAGINATION_READINESS_SECONDS,'patient_list':PAGINATION_READINESS_SECONDS,
            'source_id_live_page':PAGINATION_READINESS_SECONDS,'timeline':PAGINATION_READINESS_SECONDS}.get(stage,READINESS_SECONDS)
   self.end=time.monotonic()+seconds
@@ -251,10 +277,10 @@ def _typed_history_text(root, rendered):
  # Only visible DOM card boundaries establish type. A payment with a time
  # or code is still independent unless the source explicitly supplies a code.
  cards=root.evaluate(r"""root=>{
-  const selector='.ehr-appointment-block,.ehr-payment-block,[data-card-type="appointment"],[data-card-type="payment"]';
+  const selector='.ehr-appointment-block,.ehr-payment-block,[data-card-type="appointment"],[data-card-type="payment"],[data-card-type="sale"]';
   return [...root.querySelectorAll(selector)].filter(e=>e.checkVisibility({visibilityProperty:true}) &&
     !e.parentElement.closest(selector)).map(e=>[
-      e.matches('.ehr-payment-block,[data-card-type="payment"]')?'payment':'appointment',e.innerText.trim()]);
+      e.matches('[data-card-type="sale"]')?'sale':e.matches('.ehr-payment-block,[data-card-type="payment"]')?'payment':'appointment',e.innerText.trim()]);
  }""")
  if not cards:return rendered
  result=['[[masiha:history_page]]']
@@ -566,6 +592,7 @@ def turn_page(page,wanted):
    return new if _ready_rows(page,previous if unchanged else None,deadline=deadline) is True else False
   mark_previous()
   try:
+   visible_block(page)
    deadline.call(move.click)
    if direct is not None:
     side_name='Right' if side=='right' else 'Left'
@@ -759,6 +786,7 @@ def _open_reception(page,c,allow_login_redirect=False,*,deadline=None):
    state=deadline.until(uncovered)
   if state=='login':return False
   if state=='button':
+   visible_block(page)
    deadline.call(all_patients.click)
    wait_rows(page,deadline=deadline)
   return True
@@ -928,6 +956,27 @@ def _click_visible_tab(page,pattern,code):
   page.wait_for_timeout(350)
 
 def _mark_gallery_root(page,expected_count=None):
+ # content-visibility:auto can suppress an off-screen card's image geometry.
+ # Temporarily materialize only known photo cards; restore styles after reading.
+ changed=page.locator('.view-ehr-documents .ehr-document-card').evaluate_all(r"""cards=>{
+  const saved=[];
+  for(const card of cards){
+   if(getComputedStyle(card).contentVisibility!=='auto')continue;
+   card.setAttribute('data-masiha-gallery-materialized','1');
+   saved.push(card.getAttribute('style'));
+   card.style.setProperty('content-visibility','visible','important');
+  }
+  return saved;
+ }""")
+ try:return _discover_gallery_root(page,expected_count)
+ finally:
+  if changed:
+   page.locator('[data-masiha-gallery-materialized="1"]').evaluate_all(r"""(cards,styles)=>{
+    if(cards.length!==styles.length){cards.forEach(c=>{c.style.removeProperty('content-visibility');c.removeAttribute('data-masiha-gallery-materialized')});return}
+    cards.forEach((card,i)=>{if(styles[i]===null)card.removeAttribute('style');else card.setAttribute('style',styles[i]);card.removeAttribute('data-masiha-gallery-materialized')});
+   }""",changed)
+
+def _discover_gallery_root(page,expected_count=None):
  meta=page.evaluate(r'''args=>{
   const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
   const clear=()=>{
@@ -938,8 +987,10 @@ def _mark_gallery_root(page,expected_count=None):
    clear();
    root.setAttribute('data-masiha-gallery-root','1');
    const nodes=[root,...root.querySelectorAll('*')];
-   const sc=nodes.filter(e=>e.scrollHeight>e.clientHeight+25&&e.clientHeight>50)
-    .sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0]||root;
+   const candidates=nodes.filter(e=>e.scrollHeight>e.clientHeight+25&&e.clientHeight>50);
+   const actualScrollers=candidates.filter(e=>/auto|scroll/.test(getComputedStyle(e).overflowY));
+   const pool=actualScrollers.length?actualScrollers:candidates;
+   const sc=pool.sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0]||root;
    sc.setAttribute('data-masiha-gallery-scroll','1');
    return {images:selected.length,expected:expected==null?selected.length:expected,
     width:Math.round(root.getBoundingClientRect().width),scrollHeight:sc.scrollHeight,
@@ -986,17 +1037,31 @@ def _mark_gallery_root(page,expected_count=None):
  scroller=page.locator('[data-masiha-gallery-scroll="1"]')
  if scroller.count()==1:
   stable=0;last_count=-1
-  for _ in range(40):
-   stats=scroller.evaluate('''el=>{el.scrollTop=Math.min(el.scrollHeight,el.scrollTop+Math.max(120,el.clientHeight*.8));return {top:el.scrollTop,height:el.scrollHeight,client:el.clientHeight};}''')
-   page.wait_for_timeout(150)
-   count=root.locator('img').count()
+  for _ in range(80):
+   stats=scroller.evaluate('''el=>{el.scrollTop=Math.min(el.scrollHeight,el.scrollTop+Math.max(120,el.clientHeight*.75));return {top:el.scrollTop,height:el.scrollHeight,client:el.clientHeight};}''')
+   page.wait_for_timeout(200)
+   count=root.locator('.ehr-document-card .imgCont img' if meta.get('layout')=='ehr-document-card' else 'img').count()
    if count==last_count and stats['top']+stats['client']>=stats['height']-4:stable+=1
    else:stable=0
    last_count=count
-   if stable>=3:break
+   if stable>=6:break
   scroller.evaluate('(el)=>{el.scrollTop=0}')
-  page.wait_for_timeout(200)
+  page.wait_for_timeout(500)
  if meta.get('layout')=='ehr-document-card':
+  # Scroll each known card rather than assuming a single outer scroll container.
+  # This triggers lazy rendering even when the gallery uses nested scroll areas.
+  cards=root.locator('.ehr-document-card')
+  if expected_count is not None and cards.count()<=expected_count:
+   for i in range(cards.count()):
+    card=cards.nth(i)
+    if card.locator('.imgCont img').count()!=1 or not card.locator('.imgCont img').first.is_visible():
+     try:
+      card.scroll_into_view_if_needed(timeout=1500)
+      page.wait_for_timeout(250)
+     except Exception as exc:
+      if browser_fault_kind(exc)!='ui_wait':raise
+
+  root.locator('[data-masiha-gallery-image]').evaluate_all("es=>es.forEach(e=>e.removeAttribute('data-masiha-gallery-image'))")
   images=root.locator('img').evaluate_all(r'''es=>{
    const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
    return es.filter(img=>img.matches('.ehr-document-card .imgCont img')&&!img.closest('.medicalDescribeBtnCont')&&!img.classList.contains('no-viewer')&&visible(img)).map(img=>{
@@ -1006,7 +1071,8 @@ def _mark_gallery_root(page,expected_count=None):
      const m=t.match(/[0-9۰-۹٠-٩]{4}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}\s*[\/.-]\s*[0-9۰-۹٠-٩]{1,2}/);
      if(m){date=m[0];break;}
     }
-    return {index:es.indexOf(img),src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
+    const key='g'+es.indexOf(img);img.setAttribute('data-masiha-gallery-image',key);
+    return {index:es.indexOf(img),marker:key,src:img.currentSrc||img.src||img.getAttribute('data-src')||img.getAttribute('ng-src')||'',date,alt:img.alt||'',w:img.naturalWidth||0,h:img.naturalHeight||0,boxW:Math.round(r.width),boxH:Math.round(r.height)};
    });
   }''')
  else:
@@ -1212,37 +1278,128 @@ def _visible_media_bytes(page,raw_url,source_url):
  return data,identity,original
 
 def _stage_profile_photo(page,panel,source_url,directory):
- # Only the personal-tab portrait observed in the authenticated profile.
- # No other image from forms, visits or the EHR is eligible.
- img=panel.locator('div.pipe2x > img:visible')
- if img.count()==0:return {'status':'absent'}
- if img.count()!=1:return {'status':'warning','code':'profile_photo_ambiguous'}
+ # Identify only the portrait inside the authenticated personal-information
+ # panel. Boghrat has used several DOM wrappers; shape/border-radius is not
+ # identity evidence and must never be required.
+ marker='data-masiha-profile-photo-root'
+ selectors=(
+  'div.pipe2x img:visible',
+  '.profile-photo img:visible,.profilePhoto img:visible',
+  '.patient-photo img:visible,.patientPhoto img:visible',
+  '.person-photo img:visible,.personPhoto img:visible',
+  '[class*="avatar"] img:visible,[class*="portrait"] img:visible',
+  'img:visible',
+ )
+ def inspect():
+  return panel.evaluate(r"""(root,marker)=> {
+   const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);
+    return r.width>=16&&r.height>=16&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';};
+   const bad=e=>{
+    const text=[e.alt,e.title,e.getAttribute('aria-label'),e.className,
+      e.parentElement?.className].join(' ').toLowerCase();
+    const src=e.currentSrc||e.getAttribute('src')||e.getAttribute('data-src')||e.getAttribute('ng-src')||'';
+    return /logo|icon|placeholder|default.?avatar|no.?image|anonymous|empty.?photo/.test(text)||
+      /(?:^|[/_-])(?:placeholder|default[-_]?avatar|no[-_]?image|anonymous)(?:[./_-]|$)/i.test(src);
+   };
+   const selectors=[
+    ['div.pipe2x img',120],
+    ['.profile-photo img,.profilePhoto img,.patient-photo img,.patientPhoto img,.person-photo img,.personPhoto img',110],
+    ['[class*="avatar"] img,[class*="portrait"] img',100],
+    ['img[alt*="تصویر"],img[alt*="عکس"],img[title*="تصویر"],img[title*="عکس"]',90],
+    ['img',0]
+   ];
+   let candidates=[];
+   for(const [selector,priority] of selectors){
+    const found=[...root.querySelectorAll(selector)].filter(e=>visible(e)&&!bad(e)&&
+      !e.closest('button,a,[role="button"],.medicalDescribeBtnCont'));
+    if(found.length){
+     candidates=found.map(e=>{
+      const r=e.getBoundingClientRect(),src=e.currentSrc||e.getAttribute('src')||
+       e.getAttribute('data-src')||e.getAttribute('ng-src')||'';
+      return {e,priority,area:r.width*r.height,src};
+     });
+     break;
+    }
+   }
+   if(!candidates.length){
+    const host=root.querySelector('div.pipe2x,.profile-photo,.profilePhoto,.patient-photo,.patientPhoto,.person-photo,.personPhoto,[class*="avatar"],[class*="portrait"]');
+    const imgs=[...root.querySelectorAll('img')].filter(visible);
+    return {count:0,absent:!host||imgs.length===0||imgs.every(bad)};
+   }
+   candidates.sort((a,b)=>b.priority-a.priority||b.area-a.area);
+   const top=candidates[0],same=candidates.filter(x=>x.priority===top.priority&&
+     Math.abs(x.area-top.area)<Math.max(400,top.area*.15));
+   if(same.length!==1)return {count:same.length,ambiguous:true};
+   root.setAttribute('data-masiha-profile-photo-root','1');
+   const e=top.e;
+   const lazy=e.getAttribute('data-src')||e.getAttribute('ng-src')||e.getAttribute('data-original')||'';
+   if(!(e.currentSrc||e.getAttribute('src'))&&lazy)e.setAttribute('src',lazy);
+   return {count:1,url:e.currentSrc||e.getAttribute('src')||'',
+      complete:!!e.complete,naturalWidth:e.naturalWidth||0,
+      naturalHeight:e.naturalHeight||0,alt:e.alt||'',boxWidth:Math.round(e.getBoundingClientRect().width),
+      boxHeight:Math.round(e.getBoundingClientRect().height)};
+  }""",marker)
  try:
-  info=img.evaluate(r'''e=>({url:e.currentSrc||e.src||'',round:getComputedStyle(e).borderRadius==='50%'})''')
-  if not info['round']:return {'status':'warning','code':'profile_photo_ambiguous'}
-  raw=info['url']
-  if not raw:return {'status':'warning','code':'profile_photo_not_ready'}
-  if re.search(r'(?:^|[/_-])(?:placeholder|default[-_]?avatar|no[-_]?image|anonymous)(?:[./_-]|$)',urlsplit(raw).path,re.I):
-   return {'status':'absent'}
-  panel.evaluate("(e)=>e.setAttribute('data-masiha-profile-photo-root','1')")
-  data,_,_=_visible_media_bytes(page,raw,source_url)
-  mime=sniff_image_mime(data)
-  if mime not in ('image/jpeg','image/png','image/webp'):
-   return {'status':'warning','code':'profile_photo_format'}
-  if not 0<len(data)<=10*1024*1024:return {'status':'warning','code':'profile_photo_size'}
-  path=pathlib.Path(directory)/('portrait-'+uuid.uuid4().hex+'.part')
-  fd=os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-  with os.fdopen(fd,'wb') as f:f.write(data)
-  return {'status':'ready','temp_path':str(path),'sha256':hashlib.sha256(data).hexdigest()}
- except (Stop,MediaError) as exc:
-  if isinstance(exc,Stop) and (exc.status!='error' or exc.code=='browser_transport_retry'):raise
-  if exc.code=='media_svg_placeholder':return {'status':'absent'}
-  return {'status':'warning','code':'profile_photo_download'}
- except Exception as exc:
-  if browser_fault_kind(exc) in ('transport','target_closed'):raise
-  return {'status':'warning','code':'profile_photo_download'}
+  deadline=time.monotonic()+12
+  last_code='profile_photo_not_ready'
+  for attempt in range(3):
+   require_running()
+   try:
+    info=inspect()
+    if info and info.get('ambiguous'):
+     return {'status':'warning','code':'profile_photo_ambiguous'}
+    if not info or not info.get('count'):
+     return {'status':'absent'} if info and info.get('absent') else {'status':'warning','code':'profile_photo_not_ready'}
+    attempt_deadline=min(deadline,time.monotonic()+4)
+    while time.monotonic()<attempt_deadline and (not info.get('url') or not info.get('complete') or
+          info.get('naturalWidth',0)<1 or info.get('naturalHeight',0)<1):
+     require_running()
+     page.wait_for_timeout(250)
+     info=inspect()
+     if not info or not info.get('count'):break
+    if info and info.get('ambiguous'):
+     return {'status':'warning','code':'profile_photo_ambiguous'}
+    if not info or not info.get('count'):
+     if info and info.get('absent'):return {'status':'absent'}
+     last_code='profile_photo_not_ready'
+     continue
+    raw=info.get('url','').strip()
+    if not raw:
+     last_code='profile_photo_not_ready'
+     continue
+    if raw.lower().startswith('data:image/svg+xml'):
+     return {'status':'absent'}
+    if not info.get('complete') or info.get('naturalWidth',0)<1 or info.get('naturalHeight',0)<1:
+     last_code='profile_photo_not_ready'
+     continue
+    data,_,_=_visible_media_bytes(page,raw,source_url)
+    mime=sniff_image_mime(data)
+    if mime not in ('image/jpeg','image/png','image/webp'):
+     return {'status':'warning','code':'profile_photo_format'}
+    if not 0<len(data)<=10*1024*1024:
+     return {'status':'warning','code':'profile_photo_size'}
+    path=pathlib.Path(directory)/('portrait-'+uuid.uuid4().hex+'.part')
+    fd=os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,'wb') as f:f.write(data)
+    return {'status':'ready','temp_path':str(path),'sha256':hashlib.sha256(data).hexdigest()}
+   except (Stop,MediaError) as exc:
+    if isinstance(exc,Stop) and (exc.status!='error' or exc.code=='browser_transport_retry'):raise
+    last_code=exc.code
+    if exc.code in ('media_svg_placeholder','media_html_response','media_xml_response'):
+     return {'status':'absent' if exc.code=='media_svg_placeholder' else 'warning',
+             'code':'profile_photo_download'}
+    if exc.code not in ('media_download_failed','media_http_error','media_empty_response',
+                        'media_not_found','media_rate_limited','media_link_expired',
+                        'media_signature_mismatch','media_not_ready','media_not_visible'):
+     return {'status':'warning','code':'profile_photo_download'}
+   except Exception as exc:
+    if browser_fault_kind(exc) in ('transport','target_closed'):raise
+    last_code='profile_photo_download'
+   if attempt<2 and time.monotonic()<deadline:
+    page.wait_for_timeout(350*(attempt+1))
+  return {'status':'warning','code':'profile_photo_not_ready' if last_code=='profile_photo_not_ready' else 'profile_photo_download'}
  finally:
-  try:panel.evaluate("(e)=>e.removeAttribute('data-masiha-profile-photo-root')")
+  try:panel.evaluate("(e,marker)=>e.removeAttribute(marker)",marker)
   except Exception:pass
 
 
@@ -1285,42 +1442,82 @@ def _save_visible_image(page,raw_url,record_id,record_source_key,source_url,stor
  time.sleep(0.25)
  return result
 
+def _save_visible_image_retry(page,raw_url,record_id,record_source_key,source_url,storage,scope,event_no,appointment_code,source_date,index,appointment_identity=''):
+ transient={'media_download_failed','media_http_error','media_empty_response','media_rate_limited',
+            'media_not_visible','gallery_image_not_ready','gallery_image_source_missing',
+            'profile_photo_ambiguous','profile_photo_not_ready','profile_photo_download',
+            'profile_photo_format','profile_photo_size',
+            'visit_image_source_missing','document_source_missing'}
+ for attempt in range(3):
+  require_running()
+  try:
+   return _save_visible_image(page,raw_url,record_id,record_source_key,source_url,storage,
+                              scope,event_no,appointment_code,source_date,index,appointment_identity)
+  except Stop as exc:
+   if exc.status!='error' or exc.code not in transient or attempt==2:raise
+   print('Media retry: scope=%s item=%s attempt=%s code=%s'%(scope,index+1,attempt+2,exc.code),flush=True)
+   page.wait_for_timeout(400*(attempt+1))
+
+
 def _recoverable_media_error(exc):
  return exc.status=='error' and exc.code in {'unsupported_image_signature','media_html_response','media_xml_response','media_empty_response','media_file_too_large','media_download_failed','media_http_error','unapproved_media_origin','invalid_media_url','gallery_image_source_missing','gallery_image_not_ready','visit_image_source_missing','media_archive_write_failed','media_attach_failed','document_source_missing','media_not_visible','media_svg_placeholder','media_access_denied','media_link_expired','media_signature_mismatch','media_not_found','media_rate_limited'}
 
 def scan_gallery(page,record_id,record_source_key,source_url,storage):
  photo_count=_ehr_filter_count(page,'عکس ها')
+ if photo_count is None:raise Stop('gallery_count_unavailable','blocked')
+ if photo_count<0 or photo_count>10000:raise Stop('gallery_count_invalid','blocked')
  scope_key='gallery:original'
  if _media_scan_done(record_id,scope_key,photo_count):
   return {'skipped':True,'saved':0,'expected':photo_count,'empty':photo_count==0}
  if photo_count==0:
   _mark_scan(record_id,'gallery','gallery',None,0,0,0,'complete','')
-  return {'skipped':False,'saved':0,'expected':0,'empty':True}
- try:meta,images,root=_mark_gallery_root(page,photo_count)
- except Stop as exc:
-  if exc.code!='gallery_panel_not_found':raise
-  _click_visible_tab(page,r'عکس[\s‌]*ها','gallery_tab_missing')
-  meta,images,root=_mark_gallery_root(page,photo_count)
- expected=int(meta.get('expected') or len(images))
- if expected<0 or expected>10000:raise Stop('gallery_count_invalid')
- if photo_count is not None and photo_count!=expected:
-  _mark_scan(record_id,scope_key,'gallery',None,photo_count,len(images),0,'partial','gallery_filter_count_mismatch')
-  raise Stop('gallery_count_mismatch')
- if expected!=len(images):
-  _mark_scan(record_id,scope_key,'gallery',None,expected,len(images),0,'partial','gallery_count_mismatch')
-  raise Stop('gallery_count_mismatch')
- saved=0;failures=[]
+  return {'skipped':False,'saved':0,'expected':0,'empty':True,'partial':False}
+
+ # Angular may update the filter count before the last image card is painted.
+ # Take two independent DOM snapshots; never treat a short snapshot as complete.
+ meta=images=root=None
+ for discovery in range(3):
+  require_running()
+  try:
+   meta,images,root=_mark_gallery_root(page,photo_count)
+  except Stop as exc:
+   if exc.code!='gallery_panel_not_found' or discovery==2:
+    raise
+   _click_visible_tab(page,r'^\s*عکس[\s‌]*ها\s*$','gallery_tab_missing')
+   continue
+  meta_expected=int(meta.get('expected') if meta.get('expected') is not None else photo_count)
+  if len(images)==photo_count and meta_expected==photo_count:
+   break
+  if discovery<2:
+   # The All timeline may expose fewer images than the dedicated Photos area.
+   filters=page.locator('.ehrFilterCont md-checkbox:visible').filter(has=page.locator('._md-label span',has_text=re.compile(r'^\s*عکس[\s‌]*ها\s*$')))
+   if filters.count()==1 and filters.get_attribute('aria-checked')=='false':
+    _click_visible_tab(page,r'^\s*عکس[\s‌]*ها\s*$','gallery_tab_missing')
+   page.wait_for_timeout(1200)
+ 
+ expected=photo_count
+ found=len(images)
+ failures=[]
+ if meta_expected!=expected or found!=expected:
+  failures.append('gallery_count_mismatch')
+ # The category count is the authority. Never import extra cards from a
+ # neighbouring/combined panel if the DOM exposes more than the source count.
+ candidates=images[:expected]
+ saved=0
  try:
-  for item in images:
+  for item in candidates:
    raw=item.get('src','')
-   # Lazy thumbnails can be replaced during rendering; reread the same element.
-   thumb=root.locator('img').nth(int(item['index']))
+   # Re-resolve the exact DOM image immediately before reading its bytes.
+   thumb=root.locator('[data-masiha-gallery-image="'+item['marker']+'"]') if item.get('marker') else root.locator('img').nth(int(item['index']))
+   if thumb.count()!=1:
+    failures.append('gallery_image_source_missing');continue
    try:
     thumb.scroll_into_view_if_needed(timeout=5000)
     url='';ready=False
-    for _ in range(50):
-     state=thumb.evaluate("""el=>({url:el.currentSrc||el.getAttribute('src')||'',complete:el.complete,width:el.naturalWidth||0,height:el.naturalHeight||0})""")
-     url=state.get('url') or raw
+    for attempt in range(150):
+     if attempt%5==0:require_running()
+     state=thumb.evaluate("""el=>({url:el.currentSrc||el.getAttribute('src')||el.getAttribute('data-src')||el.getAttribute('ng-src')||el.getAttribute('data-original')||'',complete:el.complete,width:el.naturalWidth||0,height:el.naturalHeight||0})""")
+     url=state.get('url') or ''
      if url and state.get('complete') and state.get('width',0)>0 and state.get('height',0)>0:
       ready=True
       break
@@ -1338,7 +1535,7 @@ def scan_gallery(page,record_id,record_source_key,source_url,storage):
    try:
     require_running()
     original=_gallery_original(page,thumb,url)
-    _save_visible_image(page,original,record_id,record_source_key,source_url,storage,'gallery',None,'',date,int(item['index']))
+    _save_visible_image_retry(page,original,record_id,record_source_key,source_url,storage,'gallery',None,'',date,int(item['index']))
     saved+=1
    except Stop as exc:
     if exc.code!='gallery_original_unconfirmed' and not _recoverable_media_error(exc):raise
@@ -1346,12 +1543,23 @@ def scan_gallery(page,record_id,record_source_key,source_url,storage):
     print(f"Media file failed: gallery item {int(item['index'])+1} {exc.code}",flush=True)
    finally:
     _dismiss_ehr_dialogs(page)
-  _mark_scan(record_id,scope_key,'gallery',None,expected,len(images),saved,'partial' if failures else 'complete',_scan_result(failures))
+  if saved!=expected and 'gallery_count_mismatch' not in failures:
+   failures.append('gallery_count_mismatch')
+  status='partial' if failures else 'complete'
+  _mark_scan(record_id,scope_key,'gallery',None,expected,found,saved,status,_scan_result(failures))
  except Stop as exc:
-  try:_mark_scan(record_id,scope_key,'gallery',None,expected,len(images),saved,'partial',exc.code)
-  except Exception:pass
+  try:
+   detail={'expected':expected,'found':found,'saved':saved,'stage':'gallery_scan'}
+   if isinstance(exc.detail,dict):detail.update(exc.detail)
+   exc.detail=detail
+   _mark_scan(record_id,scope_key,'gallery',None,expected,found,saved,'partial',exc.code)
+  except Exception:
+   pass
   raise
- return {'skipped':False,'saved':saved,'expected':expected,'partial':bool(failures),'empty':False,'error':_scan_result(failures)}
+ return {'skipped':False,'saved':saved,'expected':expected,'found':found,
+         'partial':bool(failures),'empty':False,'error':_scan_result(failures)}
+
+
 
 def _visible_download_links(root):
  return root.locator('a[href]').evaluate_all(r"""es=>es.filter(a=>{
@@ -1378,6 +1586,69 @@ def _document_root(page):
  }""")
  return page.locator('[data-masiha-doc-root="1"]') if marked else None
 
+def _document_browser(page,count):
+ # New source UI: one list item per document, one download link for the selected item.
+ # Never use the viewer iframe URL or a guessed backend path.
+ ehr=page.locator('.view-ehr-documents:visible')
+ filters=ehr.locator('.ehrFilterCont md-checkbox:visible').filter(has=page.locator('._md-label span',has_text=re.compile(r'^\s*مدارک\s*$')))
+ if ehr.count()!=1 or filters.count()!=1 or filters.get_attribute('aria-checked')!='true':return None
+ sidebar=ehr.locator('.ehr-document-browser__sidebar:visible')
+ if sidebar.count()!=1:return None
+ items=sidebar.locator('.ehr-document-browser__item:visible')
+ if items.count()!=count:return None
+ return ehr,items
+
+def _document_browser_link(page,ehr,items,index):
+ require_running()
+ item=items.nth(index)
+ item.scroll_into_view_if_needed(timeout=5000)
+ if 'is-active' not in (item.get_attribute('class') or '').split():item.click(timeout=5000)
+ deadline=time.monotonic()+10
+ previous=None
+ while time.monotonic()<deadline:
+  require_running()
+  active=ehr.locator('.ehr-document-browser__item.is-active:visible')
+  viewer=ehr.locator('.ehr-document-browser__viewer:visible')
+  link=viewer.locator('a.ehr-document-browser__download:visible')
+  if active.count()==1 and 'is-active' in (item.get_attribute('class') or '').split() and viewer.count()==1 and link.count()==1:
+   value=link.evaluate(r"""e=>({src:e.href,valid:e.hasAttribute('download')||/دانلود|download/i.test((e.innerText||'')+' '+(e.title||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.querySelector('md-icon,i.material-icons')?.textContent||''))})""")
+   if value['valid'] and value['src'] and not value['src'].startswith('javascript:'):
+    if previous==value:
+     viewer.evaluate("e=>e.setAttribute('data-masiha-doc-root','1')")
+     return value['src']
+    previous=value
+   else:previous=None
+  page.wait_for_timeout(350)
+ raise Stop('document_source_missing')
+
+def _scan_document_browser(page,record_id,record_source_key,source_url,storage,count):
+ end=time.monotonic()+30
+ browser=None
+ while time.monotonic()<end:
+  require_running()
+  browser=_document_browser(page,count)
+  if browser is not None:break
+  # The legacy list may already be visible; let its existing path handle it.
+  if _document_root(page) is not None:return None
+  page.wait_for_timeout(400)
+ if browser is None:return None
+ ehr,items=browser;saved=0;failures=[]
+ for index in range(count):
+  try:
+   raw=_document_browser_link(page,ehr,items,index)
+   # A selected card is independently visited, even if its URL matches another.
+   _save_visible_image_retry(page,raw,record_id,record_source_key,source_url,storage,'documents',None,'','',index)
+   saved+=1
+  except Stop as exc:
+   if not _recoverable_media_error(exc):raise
+   failures.append(exc.code)
+  finally:
+   try:ehr.locator('[data-masiha-doc-root]').evaluate_all("es=>es.forEach(e=>e.removeAttribute('data-masiha-doc-root'))")
+   except Exception:pass
+ error=_scan_result(failures)
+ _mark_scan(record_id,'documents','documents',None,count,count,saved,'partial' if saved!=count else 'complete',error)
+ return {'skipped':False,'saved':saved,'expected':count,'found':count,'empty':False,'partial':saved!=count,'error':error}
+
 def scan_documents(page,record_id,record_source_key=None,source_url=None,storage=None):
  count=_ehr_filter_count(page,'مدارک')
  if _media_scan_done(record_id,'documents',count):
@@ -1388,20 +1659,27 @@ def scan_documents(page,record_id,record_source_key=None,source_url=None,storage
   return {'skipped':False,'saved':0,'expected':0,'empty':True}
  # A direct visible download link is safe to fetch only when the document area is unambiguous.
  if record_source_key and source_url and storage:
-  if _document_root(page) is None:_click_visible_tab(page,r'مدارک','documents_tab_missing')
+  if _document_root(page) is None:_click_visible_tab(page,r'^\s*مدارک\s*$','documents_tab_missing')
+  modern=_scan_document_browser(page,record_id,record_source_key,source_url,storage,count)
+  if modern is not None:return modern
   links=[]
   end=time.monotonic()+15
   while time.monotonic()<end:
    require_running()
    root=_document_root(page)
    links=_visible_download_links(root) if root is not None else []
+   unique={}
+   for item in links:
+    if item.get('src'):unique.setdefault(item['src'],item)
+   links=list(unique.values())
    if len(links)==count:break
    time.sleep(.4)
   saved=0;failures=[]
   if links:
-   for index,item in enumerate(links):
+   candidates=links[:count]
+   for index,item in enumerate(candidates):
     try:
-     _save_visible_image(page,item['src'],record_id,record_source_key,source_url,storage,'documents',None,'',item.get('date',''),index)
+     _save_visible_image_retry(page,item['src'],record_id,record_source_key,source_url,storage,'documents',None,'',item.get('date',''),index)
      saved+=1
     except Stop as exc:
      if not _recoverable_media_error(exc):raise
@@ -1417,14 +1695,37 @@ def scan_documents(page,record_id,record_source_key=None,source_url=None,storage
 
 
 def scan_patient_media(page,record_id,record_source_key,source_url,storage):
- gallery=scan_gallery(page,record_id,record_source_key,source_url,storage)
- if gallery.get('partial'):
-  reason=re.sub(r'[^a-z0-9_]+','_',str(gallery.get('error') or 'partial').lower())[:70]
-  raise Stop('gallery_scan_incomplete','blocked',{'stage':'gallery_scan','reason':reason})
- documents=scan_documents(page,record_id,record_source_key,source_url,storage)
- if documents.get('partial'):
-  reason=re.sub(r'[^a-z0-9_]+','_',str(documents.get('error') or 'partial').lower())[:70]
-  raise Stop('documents_scan_incomplete','blocked',{'stage':'documents_scan','reason':reason})
+ # Gallery and documents are independent evidence scopes. A problem in one
+ # must never prevent attempting the other, while neither may be marked done.
+ gallery_errors={
+  'gallery_count_unavailable','gallery_count_invalid','gallery_panel_not_found',
+  'gallery_panel_ambiguous','gallery_tab_missing',
+ }
+ document_errors={'documents_count_unavailable','documents_tab_missing'}
+ def run_scope(scope,fn,known_errors):
+  try:
+   result=fn(page,record_id,record_source_key,source_url,storage)
+   return result
+  except Stop as exc:
+   if exc.status not in ('error','blocked') or exc.code not in known_errors:
+    raise
+   detail=exc.detail if isinstance(exc.detail,dict) else {}
+   return {'partial':True,'saved':int(detail.get('saved') or 0),
+           'expected':detail.get('expected'),'found':detail.get('found'),
+           'error':exc.code}
+
+ gallery=run_scope('gallery',scan_gallery,gallery_errors)
+ documents=run_scope('documents',scan_documents,document_errors)
+ incomplete=[]
+ for scope,result in (('gallery',gallery),('documents',documents)):
+  if result.get('partial'):
+   incomplete.append({'scope':scope,'expected':result.get('expected'),
+                      'found':result.get('found'),'saved':result.get('saved',0),
+                      'error':result.get('error') or 'incomplete'})
+ if incomplete:
+  detail={'stage':'media_scan','scopes':incomplete}
+  code='gallery_scan_incomplete' if gallery.get('partial') else 'documents_scan_incomplete'
+  raise Stop(code,'blocked',detail)
  print('Patient media scan: gallery=%s/%s documents=%s/%s' % (
   gallery.get('saved',0),gallery.get('expected',0),documents.get('saved',0),documents.get('expected',0)),flush=True)
  return {'gallery':gallery,'documents':documents}
@@ -1904,8 +2205,9 @@ def _timeline_snapshot(ehr,history):
  deadline=Readiness('timeline')
  deadline.until(lambda:select_all(ehr,deadline.call))
  previous=None
+ stable_since=0
  def ready():
-  nonlocal previous
+  nonlocal previous,stable_since
   # Walk the scroll container before materializing the entire timeline.
   if scroll_timeline(ehr,deadline.call):
    previous=None
@@ -1917,6 +2219,7 @@ def _timeline_snapshot(ehr,history):
   result=classify(snapshot,history)
   if snapshot!=previous:
    previous=snapshot
+   stable_since=time.monotonic()
    return
   if result['ready']:
    if deadline.call(ehr.evaluate,TIMELINE_JS,True)==snapshot:return result
@@ -1931,6 +2234,11 @@ def _timeline_snapshot(ehr,history):
   if 'timeline_attachment_date_unconfirmed' in issues:
    raise Stop('timeline_attachment_date_unconfirmed','blocked')
   if 'timeline_appointment_identity_unconfirmed' in issues:
+   # Angular may expose the card before its fingerprint binding is ready.
+   # Do not accept an invalid code, but allow a bounded stabilization window.
+   missing=any(d.get('reason') in {'missing_appointment_code','missing_appointment_date'} for d in result.get('details',()))
+   if time.monotonic()-stable_since < (5 if missing else 2) and deadline.end-time.monotonic()>0.5:
+    return
    raise Stop('appointment_identity_conflict','blocked',result.get('details'))
  return deadline.until(ready)
 
@@ -2332,7 +2640,7 @@ def _restore_attachment_position(locator,position):
 
 def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=None,expected_page=None,prepared_profile=None):
  from tempfile import TemporaryDirectory
- from timeline_v2 import merge_appointments, validate_history_finance
+ from timeline_v2 import merge_appointments, validate_history_finance, goods_sales_from_history
  key,_,national,mobile=row_identity(cells)
  proof=proof or review
  if not (national or mobile or (proof and proof.get('profile'))):raise Stop('patient_identity_conflict','blocked')
@@ -2412,6 +2720,8 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
    p,personal=verified_profile()
   require_running()
   profile_photo=_stage_profile_photo(page,p,c['source_url'],staged)
+  if profile_photo.get('status')=='warning':
+   raise Stop(profile_photo.get('code') or 'profile_photo_download')
   history_first=_profile_tab(p,'سوابق ویزیت و پرداخت','history')
   for name in ['نمایش بدهی لحظه ای','نمایش جزئیات']:
    box=p.get_by_role('checkbox',name=name,exact=True)
@@ -2620,6 +2930,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
    identity.update(source_key=review['canonical'],national_id=review['national'])
    review_args['identity_review']={field:review[field] for field in ('source_key','revision','version','row_key')}
   saved=bridge('timeline_save',run_id=RUN,identity=identity,appointments=appointments,
+               goods_sales=goods_sales_from_history(summary['events']),
                transactions=summary['transactions'],snapshot=summary['financial_summary'],
                forms=record['form_fields'],files=files,revisit=revisit,profile_photo=profile_photo,
                history_finance_mismatch=history_finance_mismatch,history_finance_detail=history_finance_detail,**review_args)

@@ -133,7 +133,7 @@ def extract_profile(personal):
 
 
 # Grouped amounts use either a comma, an Arabic thousands separator, or spaces.
-MONEY_AMOUNT = r"(?:[0-9]{1,3}(?:[,٬، ][0-9]{3})+|[0-9]+)(?![0-9,٬،])"
+MONEY_AMOUNT = r"(?:[0-9]{1,3}(?:[,٬، ][0-9]{3})+|[0-9]+)(?![0-9]|[,٬،]\s*[0-9])"
 
 
 def money_number(value):
@@ -152,15 +152,14 @@ def split_services(value):
     if not text:
         return []
     items = []
-    # Boghrat separates service items with the Persian comma. English commas
-    # are also thousands separators inside prices and must not split items.
-    for part in re.split(r"\s*،\s*", text):
+    # Only separators outside price parentheses delimit services.
+    for part in re.split(r"\s*،\s*(?![^()]*\))", text):
         part = clean(part)
         if not part:
             continue
-        match = re.match(r"^(.*?)(?:\s*\((-?\d[\d,]*)\))?$", part)
+        match = re.fullmatch(rf"(.*?)\s*\((-?{MONEY_AMOUNT})\)", part)
         name = clean(match.group(1)) if match else part
-        amount = money_number(match.group(2)) if match and match.group(2) else None
+        amount = money_number(match.group(2)) if match else None
         if name:
             items.append({"name": name, "amount_toman": amount})
     return items
@@ -171,13 +170,20 @@ def split_goods(value, *, verified_only=False):
     if not text:
         return []
     items = []
-    for part in re.split(r"\s*،\s*", text):
+    # English commas delimit items only when the next item has explicit quantity.
+    qty = r"\d+(?:[.٫]\d{1,3})?"
+    cross = r"[×xX⨯]"
+    text = re.sub(r"[\u200e\u200f\u061c]", "", text)
+    for part in re.split(rf"\s*(?:،|,(?=\s*{qty}\s*{cross}))\s*", text):
         part = clean(part)
         if not part:
             continue
-        match = re.match(r"(\d+)\s*[×xX⨯]\s*(.+)$", part)
-        if match:
-            items.append({"quantity": int(match.group(1)), "name": clean(match.group(2))})
+        match = re.fullmatch(rf"({qty})\s*{cross}\s*(.+)", part)
+        suffix = re.fullmatch(rf"(.+?)\s*{cross}\s*({qty})", part) if not match else None
+        if match or suffix:
+            number, name = match.groups() if match else (suffix[2], suffix[1])
+            quantity = float(number.replace("٫", ".")) if "." in number or "٫" in number else int(number)
+            items.append({"quantity": quantity, "name": clean(name)})
         else:
             items.append({"quantity": None if verified_only else 1, "name": part})
     return items
@@ -269,7 +275,19 @@ def extract_form_fields(forms):
 
 
 PRACTITIONER_FIELD = re.compile(r"^(?:(درمانگر|پزشک)\s*[:：]\s*|assignment_ind\s+)(.+)$")
-HISTORY_CARD_TYPES = {"[[masiha:appointment]]": "appointment", "[[masiha:payment]]": "payment"}
+HISTORY_CARD_TYPES = {"[[masiha:appointment]]": "appointment", "[[masiha:payment]]": "payment",
+                      "[[masiha:sale]]": "sale"}
+
+
+def standalone_goods_event(event):
+    """Recognize a sale, not a clinical appointment with a missing ID."""
+    kind = event.get("card_type")
+    if not event.get("goods_items") or kind == "appointment":
+        return False
+    if any(event.get(k) for k in ("status", "practitioner", "service_items", "reason")):
+        return False
+    return kind in ("payment", "sale") or (not kind and not event.get("appointment_code") and not event.get("time"))
+
 
 
 def practitioner_key(name):
@@ -280,6 +298,36 @@ def practitioner_key(name):
 
 def extract_history_summary(history, *, verified_only=False):
     raw_lines = [line.strip() for line in source_text(history).splitlines() if clean(line)]
+    if verified_only:
+        # A visible field value may wrap into its own DOM line. Join only
+        # recognized labels with their values, never two independent cards.
+        field_only = re.compile(r"(?:[\w_]+\s+)?(?:کد[\s‌]*نوبت|خدمات ارائه شده|کالاهای ثبت شده|هزینه خدمات|هزینه کالا(?:ها)?|مجموع پرداختی|مجموع تسویه حساب|توضیحات)\s*[:：]\s*$")
+        field_boundary = re.compile(r"^(?:\[\[masiha:|(?:[\w_]+\s+)?(?:کد[\s‌]*نوبت|ساعت|مدت(?: نوبت)?|درمانگر|پزشک|بابت|به صورت|وضعیت|زمان ثبت نوبت|نحوه ثبت نوبت|توضیحات|خدمات ارائه شده|کالاهای ثبت شده|هزینه خدمات|هزینه کالا(?:ها)?|بدهی|بستانکاری|مجموع پرداختی|مجموع تسویه حساب|درآمد خدمات|درآمد کالاها|پرداختی[ ها‌]*|بازگشت وجه|تخفیف[ ها‌]*|مابه[ ‌]التفاوت)\s*[:：]|(?:شنبه|یکشنبه|دوشنبه|سه[ ‌]شنبه|چهارشنبه|پنجشنبه|جمعه)\s*-|\d{4}/\d{1,2}/\d{1,2}$|\(?\s*\d[\d,٬، ]*\)?(?:\s+تومان.*)?$|تومان(?:\s|$)|ساعت\s*\d{1,2}:\d{2}|مدت(?: نوبت)?\s*\d+\s*دقیقه|assignment_ind\s|history\s|adjust\s|print$)")
+        normalized = []
+        i = 0
+        while i < len(raw_lines):
+            line = raw_lines[i]
+            value = clean(line)
+            if field_only.fullmatch(value) and i+1 < len(raw_lines) and not field_boundary.search(clean(raw_lines[i+1])):
+                # Code and numeric fields are handled separately below.
+                line += " " + raw_lines[i+1]
+                i += 1
+            elif field_only.fullmatch(value) and i+1 < len(raw_lines):
+                nxt = clean(raw_lines[i+1])
+                if re.fullmatch(rf"{MONEY_AMOUNT}(?:\s+تومان)?", nxt) and re.search(r"کد|هزینه|مجموع", value):
+                    line += " " + raw_lines[i+1]
+                    i += 1
+            if re.search(r"کالاهای ثبت شده\s*[:：]", clean(line)):
+                while i+1 < len(raw_lines) and re.match(r"^\d+(?:[.٫]\d{1,3})?\s*[×xX⨯]\s*\S", clean(raw_lines[i+1])):
+                    i += 1
+                    line += "، " + raw_lines[i]
+            if re.match(r"^(?:[\w_]+\s+)?توضیحات\s*[:：]", clean(line)):
+                while i+1 < len(raw_lines) and not field_boundary.search(clean(raw_lines[i+1])):
+                    i += 1
+                    line += " " + raw_lines[i]
+            normalized.append(line)
+            i += 1
+        raw_lines = normalized
     lines = [clean(line) for line in raw_lines]
     events = []
     current = {}
@@ -331,6 +379,17 @@ def extract_history_summary(history, *, verified_only=False):
                         current["verified_goods_charge_toman"] = goods_total
                         if len(goods) == 1 and not verified_only:
                             goods[0]["amount_toman"] = goods_total
+                goods = current.get("goods_items") or []
+                if verified_only and goods:
+                    if not priced_services and not current.get("services") and explicit_goods is None:
+                        # The source provides only a goods sale and one total.
+                        current["verified_service_charge_toman"] = 0
+                        current["verified_goods_charge_toman"] = charge
+                        current["goods_cost_toman"] = charge
+                    # An aggregate may identify a single good's total, never
+                    # divide a combined amount among different goods.
+                    if len(goods) == 1 and current.get("verified_goods_charge_toman") is not None:
+                        goods[0]["amount_toman"] = current["verified_goods_charge_toman"]
             current["discounts_toman"] = sum(
                 int(item.get("amount_toman") or 0)
                 for item in (current.get("discounts") or [])
@@ -352,6 +411,11 @@ def extract_history_summary(history, *, verified_only=False):
                 current["date_jalali"] = context_date
                 current["inherited_date"] = True
             continue
+        if verified_only:
+            note = re.match(r"^(?:[\w_]+\s+)?توضیحات\s*[:：]\s*(.*)$", line)
+            if note:
+                current["notes"] = note.group(1)
+                continue
         for label, key in summary_labels.items():
             match = re.search(re.escape(label) + rf":\s*(-?{MONEY_AMOUNT})", line)
             if match:
@@ -383,7 +447,7 @@ def extract_history_summary(history, *, verified_only=False):
         if time_range:
             current["end"] = time_range.group(2)
 
-        found_codes = re.findall(r"کد\s+نوبت\s*[:：]?\s*(\d+)", line)
+        found_codes = re.findall(r"کد[\s‌‎‏]*نوبت[\s‌‎‏]*[:：]?[\s‌‎‏]*(\d+)", line) if not re.match(r"^(?:[\w_]+\s+)?توضیحات\s*[:：]", line) else []
         if verified_only and len(set(found_codes)) > 1:
             current["appointment_code_conflict"] = True
         for code in found_codes:
@@ -433,6 +497,8 @@ def extract_history_summary(history, *, verified_only=False):
         match = re.search(r"توضیحات:\s*(.+)$", line)
         if match:
             current["notes"] = clean(match.group(1))
+            if verified_only:
+                continue
 
         match = re.search(r"خدمات ارائه شده:\s*(.+)$", line)
         if match:
@@ -483,8 +549,11 @@ def extract_history_summary(history, *, verified_only=False):
 
         inline = re.fullmatch(rf"\(?\s*({MONEY_AMOUNT})\s+تومان\s+تخفیف\s*\)?", line)
         amount_line = re.fullmatch(rf"\(?\s*({MONEY_AMOUNT})\s*\)?", line)
+        inline_payment = re.fullmatch(rf"\(?\s*({MONEY_AMOUNT})\s+تومان\s+((?:کارتخوان|کارت خوان|نقدی|نقد|انتقال به حساب|کارت به کارت|بازگشت وجه|استرداد)(?:\s+[^()]*)?)\s*\)?", line) if verified_only else None
         if inline:
             amount, method = money_number(inline.group(1)), "تخفیف"
+        elif inline_payment:
+            amount, method = money_number(inline_payment.group(1)), clean(inline_payment.group(2))
         elif amount_line and index + 1 < len(lines):
             method_match = re.fullmatch(r"تومان\s*(.*)", lines[index + 1])
             if not method_match:
@@ -521,7 +590,7 @@ def extract_history_summary(history, *, verified_only=False):
         if code:
             versions = coded.setdefault(code, [])
             evidence = {k: v for k, v in event.items() if k != "code_representations"}
-            if event.get("card_type") != "payment" and evidence in versions:
+            if event.get("card_type") not in ("payment", "sale") and evidence in versions:
                 continue
             versions.append(evidence)
         unique_events.append(event)
@@ -645,6 +714,7 @@ def extract_history_summary(history, *, verified_only=False):
                 "method": "",
                 "description": "جمع هزینه مراجعه",
                 "is_snapshot": False,
+                **({"goods_sale": True} if verified_only and standalone_goods_event(event) else {}),
             })
         for method in event.get("payment_methods") or []:
             amount = method.get("amount_toman")

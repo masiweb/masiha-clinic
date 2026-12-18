@@ -193,6 +193,19 @@ _LIVE_HOLD={'timeline_attachment_ownership_unconfirmed','timeline_attachment_dat
             'service_mapping_review','goods_mapping_review','practitioner_mapping_review',
             'gallery_scan_incomplete','documents_scan_incomplete',
             'source_id_profile_unconfirmed','profile_name_unconfirmed','profile_name_conflict','appointment_identity_conflict','appointment_status_unconfirmed','appointment_practitioner_unconfirmed','appointment_evidence_conflict','attachment_format_unconfirmed','attachment_date_unconfirmed'}
+# These failures are local to one verified chart. Retry that chart four
+# times, then hold it for review and let the other parallel workers continue.
+# Storage, authentication, identity and browser-transport failures are
+# deliberately excluded: they remain fail-closed.
+_LOCAL_MEDIA_RETRY={
+    'gallery_scan_incomplete','documents_scan_incomplete',
+    'gallery_count_unavailable','gallery_count_invalid',
+    'gallery_panel_not_found','gallery_panel_ambiguous','gallery_tab_missing',
+    'documents_count_unavailable','documents_tab_missing',
+}
+def is_local_media_retry(exc):
+    return getattr(exc,'status',None) in ('error','blocked') and getattr(exc,'code',None) in _LOCAL_MEDIA_RETRY
+
 _LIST_MOVED={'source_id_list_changed','list_changed_resume_review'}
 _TAB_REVIEW={'attachment_source_edits_unconfirmed','source_edit_state_unconfirmed',
              'recovery_popup_requires_review','recovery_popup_ambiguous',
@@ -317,6 +330,18 @@ def live_record(w,page,c,storage,r,n,ids,target):
                 if phase=='record':hold_for_tab_review(exc)
                 raise
             if exc.code in _LIST_MOVED:raise
+            if is_local_media_retry(exc) and phase=='record':
+                if attempt<3:
+                    print('Source ID media retry: ordinal=%d code=%s attempt=%d'%(ordinal,exc.code,attempt+1),flush=True)
+                    w.wait_to_retry()
+                    recover()
+                    continue
+                detail=exc.detail if isinstance(exc.detail,dict) else {'stage':phase}
+                detail=dict(detail,attempt=attempt+1)
+                bridge_ok(w,'source_id_hold',**loc,error_code=exc.code,detail=detail)
+                print('Source ID media review: ordinal=%d code=%s; other workers continue'%(ordinal,exc.code),flush=True)
+                recover()
+                return
             if exc.code not in _LIVE_HOLD:
                 if not w._can_retry_record(exc):raise
                 if attempt<3:

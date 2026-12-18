@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import worker
+import source_id_worker
 from worker import Stop, _click_visible_tab, _ehr_filter_count, _fetch_approved_media, _mark_gallery_root, close_patient_file
 from timeline_v2 import TIMELINE_JS, classify
 
@@ -221,15 +222,60 @@ def run_media_checks():
             assert scanned['gallery']['saved']==1
             gallery.assert_called_once()
             documents.assert_called_once()
-        with (patch.object(worker,'scan_gallery',return_value={'partial':True,'error':'gallery_count_mismatch'}),
-              patch.object(worker,'scan_documents') as documents):
+        with (patch.object(worker,'scan_gallery',return_value={'partial':True,'saved':4,'expected':5,'found':4,'error':'gallery_count_mismatch'}),
+              patch.object(worker,'scan_documents',return_value={'partial':True,'saved':0,'expected':1,'found':0,'error':'documents_link_count_mismatch'}) as documents):
             try:
                 worker.scan_patient_media(page,77,'source-key','https://app.boghrat.com/clinic',pathlib.Path('/tmp'))
             except Stop as exc:
                 assert exc.code=='gallery_scan_incomplete'
+                assert exc.detail['stage']=='media_scan'
+                assert {x['scope'] for x in exc.detail['scopes']}=={'gallery','documents'}
             else:
-                raise AssertionError('partial gallery scan was accepted')
-            documents.assert_not_called()
+                raise AssertionError('partial media scan was accepted')
+            documents.assert_called_once()
+
+        # A gallery panel discovery failure is isolated to that scope;
+        # documents must still be attempted and the chart remains incomplete.
+        with (patch.object(worker,'scan_gallery',side_effect=Stop('gallery_panel_not_found','blocked')),
+              patch.object(worker,'scan_documents',return_value={'partial':False,'saved':1,'expected':1}) as documents):
+            try:
+                worker.scan_patient_media(page,77,'source-key','https://app.boghrat.com/clinic',pathlib.Path('/tmp'))
+            except Stop as exc:
+                assert exc.code=='gallery_scan_incomplete'
+                assert exc.detail['scopes'][0]['scope']=='gallery'
+            else:
+                raise AssertionError('missing gallery panel was accepted')
+            documents.assert_called_once()
+
+        # A count mismatch must not discard images that were actually found.
+        page.set_content(f'''
+          <div class="view-ehr-documents" style="width:1200px;height:400px;overflow:auto">
+            <div class="ehrFilterCont"><md-checkbox style="display:block;width:180px;height:26px">
+              <div class="_md-label"><span>عکس ها</span><b>2</b></div>
+            </md-checkbox></div>
+            <ul class="patientImages"><li class="ehr-document-card">
+              <div class="imgCont"><img class="absCenter" style="width:320px;height:180px" src="data:image/png;base64,{PIXEL}"></div>
+            </li></ul>
+          </div>
+        ''')
+        partial_saved=[];partial_marks=[]
+        with (patch.object(worker,'_ehr_filter_count',return_value=2),
+              patch.object(worker,'_media_scan_done',return_value=False),
+              patch.object(worker,'require_running'),
+              patch.object(worker,'_save_visible_image_retry',side_effect=lambda _page,url,*a,**k:partial_saved.append(url)),
+              patch.object(worker,'_mark_scan',side_effect=lambda *a:partial_marks.append(a))):
+            partial=worker.scan_gallery(page,78,'synthetic-source','https://app.boghrat.com/clinic',pathlib.Path('/tmp'))
+        assert partial['partial'] is True and partial['saved']==1
+        assert partial['expected']==2 and partial['found']==1
+        assert len(partial_saved)==1 and partial_marks[-1][7]=='partial'
+
+        # Image/document extraction failures are retried per chart, whereas
+        # storage, authentication and identity failures remain fatal.
+        assert source_id_worker.is_local_media_retry(Stop('gallery_scan_incomplete','blocked'))
+        assert source_id_worker.is_local_media_retry(Stop('documents_scan_incomplete','blocked'))
+        for code in ('local_storage_error','media_archive_write_failed','operator_pause',
+                     'session_expired','source_id_list_changed','source_id_unconfirmed'):
+            assert not source_id_worker.is_local_media_retry(Stop(code,'blocked')),code
 
         page.set_content("""<div class="mt-panel"><button onclick="this.dataset.clicked='yes'">person   اطلاعات شخصی</button><button>history سوابق ویزیت و پرداخت</button><p>اطلاعات شخصی نمونه آزمایشی</p></div>""")
         panel=page.locator('.mt-panel')

@@ -13,6 +13,30 @@ sample.width = 64;
 sample.height = 36;
 const pixels = sample.getContext('2d', { willReadFrequently: true });
 let session = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let leaving = false;
+const retryDelays = [2000, 4000, 8000];
+
+function cancelReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectAttempts = 0;
+}
+
+function scheduleReconnect(message) {
+    if (leaving || reconnectAttempts >= retryDelays.length) {
+        draw(message);
+        return;
+    }
+    const delay = retryDelays[reconnectAttempts++];
+    status.textContent = 'اتصال تصویر قطع شد؛ اتصال مجدد خودکار (' + reconnectAttempts + '/3)…';
+    toggle.textContent = 'لغو اتصال مجدد';
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!leaving && !session) connectViewer();
+    }, delay);
+}
 
 function draw(message, ready = false) {
     status.textContent = message;
@@ -83,15 +107,12 @@ form.querySelector('[data-vnc-cancel]').addEventListener('click', () => {
     toggle.focus();
 });
 
-toggle.addEventListener('click', async () => {
-    if (session) {
-        finish(session, 'قطع شده');
-        return;
-    }
+async function connectViewer() {
+    if (session || leaving) return;
 
-    const current = {};
+    const current = { connected: false, authRequested: false, connectedAt: 0 };
     session = current;
-    startDeadline(current, 15000, 'اتصال در مهلت مقرر برقرار نشد.');
+    startDeadline(current, 25000, 'اتصال در مهلت مقرر برقرار نشد.');
     draw('در حال اتصال…');
     try {
         const { default: RFB } = await import('/imports/browser/core/rfb.js');
@@ -104,6 +125,7 @@ toggle.addEventListener('click', async () => {
         client.scaleViewport = true;
         client.addEventListener('credentialsrequired', ({ detail }) => {
             if (session !== current) return;
+            current.authRequested = true;
             const types = detail?.types;
             if (!Array.isArray(types) || !types.length ||
                 types.some(type => type !== 'username' && type !== 'password')) {
@@ -126,6 +148,8 @@ toggle.addEventListener('click', async () => {
         });
         client.addEventListener('connect', () => {
             if (session !== current) return;
+            current.connected = true;
+            current.connectedAt = performance.now();
             clearTimeout(current.deadline);
             clearCredentials();
             draw('اتصال برقرار شد؛ در انتظار تصویر…');
@@ -133,18 +157,42 @@ toggle.addEventListener('click', async () => {
             const firstFrameDeadline = performance.now() + 2500;
             current.frameTimer = setInterval(() => {
                 const painted = hasVisibleFrame();
+                // Only a stable, actually painted session resets the retry
+                // budget. Rapid connect/disconnect cycles remain bounded.
+                if (painted && performance.now() - current.connectedAt >= 30000) reconnectAttempts = 0;
                 if (painted === visible || (!painted && performance.now() < firstFrameDeadline)) return;
                 visible = painted;
                 draw(painted ? 'تصویر مرورگر آماده است' : 'اتصال برقرار است؛ تصویر خالی یا نامشخص است.', painted);
             }, 500);
         });
         client.addEventListener('disconnect', ({ detail }) => {
-            finish(current, detail.clean ? 'قطع شده' :
-                'اتصال برقرار نشد یا قطع شد. نشست مدیریت و سرویس مرورگر را بررسی کنید.', false);
+            if (session !== current) return;
+            const message = 'اتصال برقرار نشد یا قطع شد. نشست مدیریت و سرویس مرورگر را بررسی کنید.';
+            // Do not retry credential prompts, security failures, manual
+            // disconnects, or an initial failed login. Never store credentials.
+            const retry = !detail.clean && !current.authRequested &&
+                (current.connected || reconnectAttempts > 0);
+            finish(current, detail.clean ? 'قطع شده' : message, false);
+            if (retry) scheduleReconnect(message);
         });
     } catch {
         finish(current, 'بارگیری مرورگر راه دور ممکن نشد.');
     }
+}
+
+toggle.addEventListener('click', () => {
+    if (reconnectTimer !== null) {
+        cancelReconnect();
+        draw('اتصال مجدد لغو شد.');
+        return;
+    }
+    if (session) {
+        cancelReconnect();
+        finish(session, 'قطع شده');
+        return;
+    }
+    cancelReconnect();
+    connectViewer();
 });
 
 fullscreen.addEventListener('click', async () => {
@@ -159,7 +207,14 @@ fullscreen.addEventListener('click', async () => {
     }
 });
 window.addEventListener('pagehide', () => {
+    leaving = true;
+    cancelReconnect();
     if (session) finish(session, 'قطع شده');
+});
+window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    leaving = false;
+    if (panel.dataset.autoconnect === '1' && !session) connectViewer();
 });
 
 if (panel.dataset.autoconnect === '1') toggle.click();
