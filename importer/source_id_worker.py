@@ -203,6 +203,25 @@ _LOCAL_MEDIA_RETRY={
     'gallery_panel_not_found','gallery_panel_ambiguous','gallery_tab_missing',
     'documents_count_unavailable','documents_tab_missing',
 }
+# Transient, read-only UI/media faults: restart with a fresh source generation.
+# Identity, source edits, access denial, ownership, file limits, reconciliation
+# and permanent integrity failures are deliberately not in this set.
+RECORD_RESTART_CODES=_LOCAL_MEDIA_RETRY|{
+    'profile_photo_not_ready','profile_photo_download','profile_photo_ambiguous',
+    'profile_panel_changed','profile_tab_ambiguous','content_not_ready','timeline_not_ready',
+    'profile_sections_unconfirmed','record_file_close_unconfirmed','record_file_panel_missing',
+    'record_menu_action_unconfirmed','nested_dialog_close_unconfirmed','record_file_close_ambiguous',
+    'history_pagination_unconfirmed','section_access_unconfirmed','section_control_ambiguous',
+    'record_menu_missing','record_menu_state_unconfirmed','profile_form_structure_unconfirmed',
+    'timeline_form_field_unconfirmed','timeline_form_filter_unconfirmed','timeline_form_structure_unconfirmed',
+    'subscription_notice_ambiguous','subscription_notice_backdrop_unconfirmed',
+    'media_download_failed','media_http_error','media_empty_response','media_rate_limited',
+    'media_not_visible','media_not_ready','media_not_found','media_link_expired','media_html_response',
+    'media_xml_response','media_signature_mismatch','gallery_image_source_missing',
+    'gallery_image_not_ready','gallery_original_unconfirmed','visit_image_source_missing',
+    'document_source_missing','timeline_write_retry','reception_browser_error',
+    'pagination_changed','pagination_mismatch','columns_changed',
+}
 def is_local_media_retry(exc):
     return getattr(exc,'status',None) in ('error','blocked') and getattr(exc,'code',None) in _LOCAL_MEDIA_RETRY
 
@@ -252,11 +271,31 @@ def live_record(w,page,c,storage,r,n,ids,target):
             if exc.code in _TAB_REVIEW and (observed or phase=='record'):
                 hold_for_tab_review(exc)
             raise
+    def restart_attachment(exc,attempt):
+        # A failed download is never counted or skipped. Bind the failure to
+        # the admitted ID before requesting the next safe browser generation.
+        detail=getattr(exc,'detail',None)
+        reason=detail.get('reason') if isinstance(detail,dict) else None
+        if not isinstance(reason,str) or not re.fullmatch(r'[a-z0-9_]{1,100}',reason):
+            reason='local_retries_exhausted' if getattr(exc,'stage','')=='attachment_download_exhausted' else 'download_unconfirmed'
+        bridge_ok(w,'source_id_hold',**loc,error_code='timeline_download_unconfirmed',
+                  detail={'stage':'attachment_download','section':'coordinated_restart',
+                          'reason':reason,'attempt':attempt+1})
+        print('Source ID attachment recovery requested: ordinal=%d reason=%s'%(ordinal,reason),flush=True)
+        raise w.Stop('attachment_download_restart','error')
+    def restart_record(code,stage,attempt):
+        bridge_ok(w,'source_id_hold',**loc,error_code=code,
+                  detail={'stage':stage,'section':'coordinated_restart',
+                          'reason':code,'attempt':attempt+1})
+        print('Source ID record recovery requested: ordinal=%d code=%s'%(ordinal,code),flush=True)
+        raise w.Stop('record_generation_restart','error')
     def handle_wait(exc,attempt):
         stage=getattr(exc,'stage','record_browser_wait' if phase=='record' else 'source_id_live_page')
         if not isinstance(exc,w.ReadinessTimeout):
             exc=w.ReadinessTimeout(stage,n,index)
         print('Source ID UI retry: ordinal=%d stage=%s attempt=%d'%(ordinal,stage,attempt+1),flush=True)
+        if stage=='attachment_download_exhausted' and phase=='record':
+            restart_attachment(exc,attempt)
         if stage=='history_tab' and phase=='record':
             # Do not consume a failing record or continue a potentially
             # stale browser generation. The durable ID and exact location
@@ -265,6 +304,9 @@ def live_record(w,page,c,storage,r,n,ids,target):
                       detail={'stage':'history_tab','reason':'coordinated_restart','attempt':attempt+1})
             print('Source ID history tab recovery requested: ordinal=%d'%ordinal,flush=True)
             raise w.Stop('history_tab_restart','error')
+        if phase=='record' and record_timeout(exc):
+            code='readiness_timeout_'+re.sub(r'[^a-z0-9_]','_',stage.lower())[:60]
+            restart_record(code,stage,attempt)
         if attempt==3 or getattr(exc,'local_retry_exhausted',False):
             if not record_timeout(exc):
                 if observed or phase=='record':
@@ -338,6 +380,11 @@ def live_record(w,page,c,storage,r,n,ids,target):
                 if phase=='record':hold_for_tab_review(exc)
                 raise
             if exc.code in _LIST_MOVED:raise
+            if (phase=='record' and exc.code=='timeline_download_unconfirmed'
+                    and exc.status in ('error','blocked')):
+                restart_attachment(exc,attempt)
+            if phase=='record' and exc.status in ('error','blocked') and exc.code in RECORD_RESTART_CODES:
+                restart_record(exc.code,phase,attempt)
             if is_local_media_retry(exc) and phase=='record':
                 if attempt<3:
                     print('Source ID media retry: ordinal=%d code=%s attempt=%d'%(ordinal,exc.code,attempt+1),flush=True)

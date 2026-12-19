@@ -48,24 +48,35 @@ def check_worker_tab_capacity(context, owners, slot, cap, replacing=None):
 
 PAGE_GUARD=100000
 
-# Only known temporary infrastructure and list consistency failures are
-# eligible for a deferred, newly verified sweep. Auth, access, identity,
-# source edits, DB, storage and unknown faults must remain fail-closed.
+# Recovery never races an older generation: all its workers have exited
+# before the timer starts a fresh browser pass. Explicit integrity, access,
+# operator and protected-source failures remain fail-closed.
+RECORD_GENERATION_RESTART={'history_tab_restart','attachment_download_restart','record_generation_restart'}
 RETRYABLE_GENERATION={
     'source_id_list_changed','list_changed_resume_review',
     'channel_reconnect_exhausted','tab_reopen_exhausted','readiness_timeout',
     'browser_transport_retry','reception_tab_closed','manual_browser_unavailable','history_tab_restart',
-    'reception_not_ready','memory_guard',
-}
+    'reception_not_ready','memory_guard','runtime_error','worker_process_exit',
+}|RECORD_GENERATION_RESTART
+
+def retry_code(code):
+    return 'record_generation_restart' if code in s.RECORD_RESTART_CODES else code
 
 def generation_retry(codes,phase,clean_exit):
+    codes=[retry_code(code) for code in codes]
     if not clean_exit or not codes or any(code not in RETRYABLE_GENERATION for code in codes):
         return None
     if phase=='done':return None
-    if 'history_tab_restart' in codes:return 'history_tab_restart'
-    return next((code for code in reversed(codes) if code in ('source_id_list_changed','list_changed_resume_review')),codes[-1])
+    # A rejected stored page must force an ordered live sweep, even if a
+    # different tab also requested recovery during the same generation.
+    moved=next((code for code in codes if code in ('source_id_list_changed','list_changed_resume_review')),None)
+    if moved:return moved
+    record_restart=next((code for code in codes if code in RECORD_GENERATION_RESTART),None)
+    if record_restart:return record_restart
+    return codes[-1]
 
 def defer_generation(code):
+    code=retry_code(code)
     if code not in RETRYABLE_GENERATION:raise ValueError('unsupported_retry')
     result=w.bridge('parallel_retry',run_id=w.RUN,code=code)
     if not result.get('ok'):raise w.Stop('local_storage_error')
@@ -90,6 +101,39 @@ def initial_schedule(count,workers):
             'end_page':(count+9)//10 if count else PAGE_GUARD,
             'end_confirmed':False,'admitted':0,'count':count,
             'verified':0,'failed':False}
+
+def recovery_plan(rows,count,workers):
+    # A contiguous, full, unique durable page prefix is required. Each
+    # assigned page is compared with this exact live ID list before reading,
+    # and final verification still checks all pages, including saved ones.
+    if not rows:return None
+    pages={};open_pages=set();priority=set();seen={}
+    for item in rows:
+        try:n=int(item['page_no']);row=int(item['row_no']);identifier=item['source_id']
+        except (KeyError,ValueError,TypeError):return None
+        if not 1<=n<=PAGE_GUARD or not isinstance(identifier,str) or not s.VALID.fullmatch(identifier):return None
+        ids=pages.setdefault(n,[])
+        if row!=len(ids) or row>=10 or identifier in seen:return None
+        ids.append(identifier);seen[identifier]=n
+        if item.get('status')!='complete':
+            open_pages.add(n)
+            if item.get('restart'):priority.add(n)
+    last=len(pages)
+    if set(pages)!=set(range(1,last+1)) or any(len(ids)!=10 for ids in pages.values()):return None
+    used=len(seen)
+    end=(count+9)//10 if count else PAGE_GUARD
+    if last>end or (count and used>count):return None
+    pending=sorted(open_pages,key=lambda n:(n not in priority,n))
+    initial=pending[:workers]
+    backlog=pending[workers:]
+    next_page=last+1
+    while len(initial)<workers and next_page<=end:
+        initial.append(next_page);next_page+=1
+    if not initial:return None
+    schedule=initial_schedule(count,len(initial))
+    schedule.update(admit_next=last+1,next_page=next_page,admitted=used)
+    return dict(plan=[(n,0,10) for n in initial],backlog=[(n,0,10) for n in backlog],
+                expected={n:tuple(ids) for n,ids in pages.items()},seen=seen,schedule=schedule)
 
 def page_ids_or_end(page,n):
     try:return tuple(s.live_list(w,page,n))
@@ -501,6 +545,8 @@ def main():
             if not expired:return
             if generation==1:raise w.Stop('session_expired','blocked')
             print('Parallel session expired; all workers stopped; restarting once',flush=True)
+            time.sleep(5)
+            w.require_running()
         return
 
 def run_generation(r,c,login_c,storage,count,workers,renew=False):
@@ -533,7 +579,8 @@ def resume_history_target(fresh,c,storage,r):
                 and int(x['ordinal'])==int(target['ordinal']) and int(x['index'])==index),None)
     if not exact:raise w.Stop('source_id_list_changed','blocked')
     if exact['status']=='complete':return True
-    print(f'History recovery: retrying admitted ordinal={target["ordinal"]} page={n} row={index+1}',flush=True)
+    label='Attachment' if target.get('error_code')=='timeline_download_unconfirmed' else 'History'
+    print(f'{label} recovery: retrying admitted ordinal={target["ordinal"]} page={n} row={index+1}',flush=True)
     old_wait=w.READINESS_SECONDS;old_personal=w.PERSONAL_TAB_READINESS_SECONDS
     w.READINESS_SECONDS=25;w.PERSONAL_TAB_READINESS_SECONDS=30
     try:
@@ -594,7 +641,8 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
             if not w._reception_route(fresh) or not w._ready_rows(fresh):
                 raise w.Stop('reception_not_ready','blocked')
             print('Parallel coordinator: reception session verified',flush=True)
-            resume_history_target(fresh,c,storage,r)
+            # All workers restart together; the durable incomplete pages
+            # are assigned first instead of blocking every tab on one chart.
             available=memory_available()
             capacity=memory_limited_workers(workers,available)
             if capacity<1:raise w.Stop('memory_guard','blocked')
@@ -607,16 +655,28 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
             existing=[target_id(page) for page in pages[:workers]]
             if len(set(existing))!=len(existing):raise w.Stop('manual_browser_context_ambiguous','blocked')
             print('Parallel engine: fresh reception verified; creating remaining tabs',flush=True)
+        resume=s.bridge_ok(w,'source_id_resume_plan')
+        recovered=recovery_plan(resume.get('rows',[]),count,workers)
+        if recovered:
+            workers=len(recovered['plan'])
+            c['_parallel_tab_cap']=workers
+            print(f'Parallel durable resume: admitted={recovered["schedule"]["admitted"]} first_pages={[x[0] for x in recovered["plan"]]} queued_pages={len(recovered["backlog"])}',flush=True)
+        else:
+            print('Parallel durable resume: verified ordered sweep',flush=True)
         ctx=mp.get_context('spawn')
         start=time.monotonic()
         with ctx.Manager() as manager:
             lock=manager.RLock();startup=manager.Lock();ready=manager.dict();claims=manager.dict();attempted=manager.dict()
             stop=manager.Event();errors=manager.list();results=manager.dict()
             tasks=manager.Queue();leases=manager.dict();retries=manager.dict()
-            expected=manager.dict();seen=manager.dict();record_faults=manager.dict()
+            expected=manager.dict(recovered['expected'] if recovered else {})
+            seen=manager.dict(recovered['seen'] if recovered else {})
+            record_faults=manager.dict()
             owners=manager.dict({target: slot for slot, target in enumerate(existing, 1)})
-            plan=initial_plan(count,workers)
-            schedule=manager.dict(initial_schedule(count,workers))
+            plan=recovered['plan'] if recovered else initial_plan(count,workers)
+            schedule=manager.dict(recovered['schedule'] if recovered else initial_schedule(count,workers))
+            if recovered:
+                for task in recovered['backlog']:tasks.put(task)
             for i in range(1,workers+1):leases[i]=plan[i-1]
             procs=[ctx.Process(target=page_worker,args=(i,plan[i-1],existing[i-1] if i<=len(existing) else None,tasks,lock,startup,ready,claims,attempted,stop,errors,results,r,c,str(storage),expected,workers,leases,retries,seen,schedule,record_faults,controller,owners)) for i in range(1,workers+1)]
             for p in procs:p.start()
@@ -632,8 +692,7 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
                 stop.set()
                 # Let in-flight browser reads and serialized bridge calls unwind;
                 # never restart a generation while a prior worker can still write.
-                history_restart=any(code=='history_tab_restart' for _,code in errors)
-                deadline=time.monotonic()+(90 if history_restart else 30)
+                deadline=time.monotonic()+90
                 for p in procs:p.join(max(0,deadline-time.monotonic()))
                 for p in procs:
                     if p.is_alive():p.terminate();p.join()
@@ -643,6 +702,8 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
                 # reauthentication; never retry a verification/access denial,
                 # a storage failure, resource guard or ambiguous identity.
                 codes=[code for _,code in errors]
+                if claims or leases or any(p.exitcode!=0 for p in procs):
+                    codes.append('worker_process_exit')
                 if 'session_expired' in codes and all(code in ('session_expired','readiness_timeout','tab_reopen_exhausted','channel_reconnect_exhausted') for code in codes) and not claims and all(p.exitcode==0 for p in procs):
                     print('Parallel coordinator: session expired; durable checkpoints retained',flush=True)
                     return True
@@ -661,7 +722,16 @@ def run_controlled_generation(r,c,login_c,storage,count,workers,controller):
                 # that the present source list was fully covered.
                 if not count and captured!=schedule['admitted']:complete=False
                 clean_exit=not claims and not leases and all(p.exitcode==0 for p in procs)
-                retry=generation_retry(codes,schedule['phase'],clean_exit)
+                if not codes and not int(progress['held']) and (schedule['phase']!='done' or not complete):
+                    # An interrupted or internally incomplete sweep with no
+                    # clinical review holds is a technical recovery, not a
+                    # reason to silently pause the timer.
+                    codes.append('source_id_list_changed')
+                # A dead process may leave stale manager claims, but can no
+                # longer write. The systemd unit drains before the next timer
+                # starts; resume from persisted DB state, not those claims.
+                retry_phase='incomplete' if schedule['phase']=='done' and not complete else schedule['phase']
+                retry=generation_retry(codes,retry_phase,all(not p.is_alive() for p in procs))
                 if schedule['phase']=='done' and complete and not int(progress['held']) and not int(progress['pending']) and not fatal and clean_exit:
                     w.bridge('stop',run_id=w.RUN,status='complete',code='source_id_target_complete')
                 elif retry:
@@ -680,7 +750,7 @@ if __name__=='__main__':
         if w.RUN:
             if e.code in ('human_verification','verification_required','manual_login_required','session_expired','unexpected_login_origin','clinic_mismatch') or getattr(e,'stage','').startswith('login_'):
                 w.bridge('stop',run_id=w.RUN,status='blocked',code=e.code)
-            elif e.code in RETRYABLE_GENERATION and not getattr(e,'stage','').startswith('login_'):
+            elif retry_code(e.code) in RETRYABLE_GENERATION and not getattr(e,'stage','').startswith('login_'):
                 defer_generation(e.code)
                 sys.exit(0)
             else:w.bridge('parallel_finish',run_id=w.RUN,failed=True,code=e.code)
@@ -689,7 +759,10 @@ if __name__=='__main__':
     except Exception as exc:
         # Do not let the timer repeatedly launch a failed run.
         if w.RUN:
-            try:w.bridge('parallel_finish',run_id=w.RUN,failed=True)
+            try:
+                print('Parallel engine unexpected technical failure: '+type(exc).__name__,flush=True)
+                defer_generation('runtime_error')
+                sys.exit(0)
             except Exception:pass
         print('Parallel engine stopped: runtime_error '+type(exc).__name__,flush=True)
         sys.exit(1)

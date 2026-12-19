@@ -207,8 +207,8 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
  $id=(int)($in['run_id']??0);$r=q('SELECT * FROM import_runs WHERE id=?',[$id])->fetch();if(!$r)response(['error'=>'missing']);
  if($op==='parallel_retry'){
   $allowed=['source_id_list_changed','list_changed_resume_review','channel_reconnect_exhausted',
-    'tab_reopen_exhausted','readiness_timeout','history_tab_restart','browser_transport_retry','reception_tab_closed',
-    'manual_browser_unavailable','reception_not_ready','memory_guard'];
+    'tab_reopen_exhausted','readiness_timeout','history_tab_restart','attachment_download_restart','browser_transport_retry','reception_tab_closed',
+    'manual_browser_unavailable','reception_not_ready','memory_guard','record_generation_restart','runtime_error','worker_process_exit'];
   $code=$in['code']??'';
   if(!is_string($code)||!in_array($code,$allowed,true))response(['ok'=>false,'error'=>'retry_reason_invalid']);
   $db->beginTransaction();
@@ -216,22 +216,20 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
   $current=q('SELECT * FROM import_runs WHERE id=? FOR UPDATE',[$id])->fetch();
   // Never re-enable a manually paused or otherwise stopped run.
   if(!$current||$current['status']!=='running'){$db->rollBack();response(['ok'=>true,'stop'=>true]);}
-  // Back off across process restarts using durable event history. Retain
-  // all admitted IDs and checkpoints; the next sweep verifies locations anew.
-  $recent=(int)q("SELECT COUNT(*) FROM import_events WHERE run_id=? AND code='parallel_auto_retry'
-    AND created_at>=DATE_SUB(NOW(),INTERVAL 10 MINUTE)",[$id])->fetchColumn();
-  $delay=min(300,10*(2**min(5,$recent)));
+  // Resume five seconds after the old generation has drained. Keep the
+  // exact reason and durable IDs; never advance the failed checkpoint.
+  $delay=5;
   $message='بازیابی خودکار موتور پس از '.$delay.' ثانیه؛ اطلاعات ثبت‌شده محفوظ‌اند. علت: '.$code;
   q("UPDATE import_runs SET not_before=DATE_ADD(NOW(),INTERVAL ? SECOND),message=? WHERE id=? AND status='running'",
     [$delay,$message,$id]);
-  q("INSERT INTO import_events(run_id,code,page_no,row_no) VALUES(?,'parallel_auto_retry',?,?)",
-    [$id,$current['page_no'],$current['row_no']]);
+  q("INSERT INTO import_events(run_id,code,page_no,row_no,error_detail) VALUES(?,'parallel_auto_retry',?,?,?)",
+    [$id,$current['page_no'],$current['row_no'],json_encode(['reason'=>$code],JSON_THROW_ON_ERROR)]);
   $db->commit();response(['ok'=>true,'delay_seconds'=>$delay]);
  }
  if($op==='parallel_finish'){
   $db->beginTransaction();
   q('SELECT id FROM import_connections WHERE id=1 FOR UPDATE');
-  $reasons=['timeline_attachment_ownership_unconfirmed'=>'انتساب مدرک به نوبت نامشخص است','timeline_attachment_date_unconfirmed'=>'تاریخ مدرک قابل تأیید نیست','browser_record_recovery_exhausted'=>'بازیابی ارتباط در یک پرونده ناموفق بود','timeline_position_unconfirmed'=>'موقعیت مدرک قابل تأیید نیست','attachment_source_edits_unconfirmed'=>'تغییرات احتمالی فرم منبع؛ تب برای بررسی محفوظ است','source_edit_state_unconfirmed'=>'وضعیت فرم منبع قابل تأیید نیست','recovery_popup_requires_review'=>'پنجره منبع نیازمند بررسی دستی است','recovery_popup_ambiguous'=>'پنجره‌های منبع مبهم هستند','timeline_form_popup_ambiguous'=>'فرم باز منبع مبهم است','timeline_form_close_unconfirmed'=>'بستن فرم منبع قابل تأیید نیست','memory_guard'=>'کمبود حافظه سرور','page_limit_guard'=>'حد فنی صفحه‌بندی؛ نیازمند بررسی','runtime_error'=>'خطای فنی نیازمند بررسی','source_id_list_changed'=>'تغییر فهرست شناسه‌های منبع','channel_reconnect_exhausted'=>'بازیابی ارتباط مرورگر ناموفق','tab_reopen_exhausted'=>'بازگشایی تب ناموفق','readiness_timeout'=>'آماده‌سازی رابط کاربری ناموفق','history_tab_restart'=>'بازیابی هماهنگ تب سوابق ناموفق؛ نقطه ثبت‌شده محفوظ است','source_id_review_pending'=>'پرونده‌های باقیمانده یا نیازمند بررسی'];
+  $reasons=['timeline_attachment_ownership_unconfirmed'=>'انتساب مدرک به نوبت نامشخص است','timeline_attachment_date_unconfirmed'=>'تاریخ مدرک قابل تأیید نیست','browser_record_recovery_exhausted'=>'بازیابی ارتباط در یک پرونده ناموفق بود','timeline_position_unconfirmed'=>'موقعیت مدرک قابل تأیید نیست','attachment_source_edits_unconfirmed'=>'تغییرات احتمالی فرم منبع؛ تب برای بررسی محفوظ است','source_edit_state_unconfirmed'=>'وضعیت فرم منبع قابل تأیید نیست','recovery_popup_requires_review'=>'پنجره منبع نیازمند بررسی دستی است','recovery_popup_ambiguous'=>'پنجره‌های منبع مبهم هستند','timeline_form_popup_ambiguous'=>'فرم باز منبع مبهم است','timeline_form_close_unconfirmed'=>'بستن فرم منبع قابل تأیید نیست','memory_guard'=>'کمبود حافظه سرور','page_limit_guard'=>'حد فنی صفحه‌بندی؛ نیازمند بررسی','runtime_error'=>'خطای فنی نیازمند بررسی','source_id_list_changed'=>'تغییر فهرست شناسه‌های منبع','channel_reconnect_exhausted'=>'بازیابی ارتباط مرورگر ناموفق','tab_reopen_exhausted'=>'بازگشایی تب ناموفق','readiness_timeout'=>'آماده‌سازی رابط کاربری ناموفق','history_tab_restart'=>'بازیابی هماهنگ تب سوابق ناموفق؛ نقطه ثبت‌شده محفوظ است','attachment_download_restart'=>'بازیابی هماهنگ دانلود پیوست ناموفق؛ نقطه ثبت‌شده محفوظ است','timeline_download_unconfirmed'=>'دانلود پیوست قابل تأیید نیست','source_id_review_pending'=>'پرونده‌های باقیمانده یا نیازمند بررسی'];
   $code=(string)($in['code']??'');$reason=$reasons[$code]??'نیازمند بررسی';
   q("UPDATE import_runs SET status='paused',message=? WHERE id=? AND status='running'",
     [!empty($in['failed'])?'موتور موازی: '.$reason.'؛ پرونده‌های ثبت‌شده محفوظ‌اند.':'پیمایش موازی پایان یافت.',$id]);
@@ -254,7 +252,7 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    'retry_page'=>q('SELECT MIN(page_no) FROM import_identity_observations WHERE account_key=? AND technical_code IS NOT NULL',
     [$r['account_key']])->fetchColumn()]);
  }
- if(in_array($op,['source_id_targets','source_id_snapshot','source_id_page','source_id_progress','source_id_live_init','source_id_live_page','source_id_live_progress','source_id_history_retry','source_id_observe','source_id_hold'],true)){
+ if(in_array($op,['source_id_targets','source_id_snapshot','source_id_page','source_id_progress','source_id_live_init','source_id_live_page','source_id_live_progress','source_id_history_retry','source_id_resume_plan','source_id_observe','source_id_hold'],true)){
   require_once __DIR__.'/source_id_native.php';
   require_once __DIR__.'/mobile_identity.php';
   if(!sourceIdMode($id))response(['ok'=>false,'error'=>'source_id_mode_required']);
@@ -275,15 +273,45 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    }
    $db->commit();response(['ok'=>true,'count'=>$count]);
   }
+  if($op==='source_id_resume_plan'){
+   if(!sourceIdLiveMode($id))throw new RuntimeException('source_id_live_required');
+   $detail=q("SELECT error_detail FROM import_events WHERE run_id=? AND code='parallel_auto_retry' ORDER BY id DESC LIMIT 1",[$id])->fetchColumn();
+   $reason=is_string($detail)?(json_decode($detail,true)['reason']??''):'';
+   // If a durable page was rejected, fall back to an ordered current-list
+   // sweep, otherwise a stale layout would cause a permanent retry loop.
+   if(in_array($reason,['source_id_list_changed','list_changed_resume_review'],true)){
+    $db->commit();response(['ok'=>true,'rows'=>[]]);
+   }
+   $rows=q("SELECT l.page_no,l.row_no,t.source_id,
+      CASE WHEN k.status='complete' AND m.record_id IS NOT NULL AND p.record_id IS NOT NULL
+       AND (SELECT g.status FROM import_media_scans g WHERE g.record_id=m.record_id AND g.source_scope='gallery'
+            ORDER BY g.updated_at DESC,g.scope_key DESC LIMIT 1)='complete'
+       AND (SELECT g.saved_count=g.expected_count FROM import_media_scans g WHERE g.record_id=m.record_id AND g.source_scope='gallery'
+            ORDER BY g.updated_at DESC,g.scope_key DESC LIMIT 1)=1
+       AND (SELECT d.status FROM import_media_scans d WHERE d.record_id=m.record_id AND d.source_scope='documents'
+            ORDER BY d.updated_at DESC,d.scope_key DESC LIMIT 1)='complete'
+       AND (SELECT d.saved_count=d.expected_count FROM import_media_scans d WHERE d.record_id=m.record_id AND d.source_scope='documents'
+            ORDER BY d.updated_at DESC,d.scope_key DESC LIMIT 1)=1
+       THEN 'complete' WHEN k.status='incomplete' THEN 'incomplete' ELSE 'pending' END AS status,
+      CASE WHEN k.status='incomplete' AND COALESCE(k.error_detail,'') LIKE '%coordinated_restart%' THEN 1 ELSE 0 END AS restart
+      FROM boghrat_source_id_live_targets l
+      JOIN boghrat_source_id_targets t ON t.run_id=l.run_id AND t.ordinal=l.ordinal
+      LEFT JOIN import_checkpoints k ON k.run_id=t.run_id AND k.source_key=t.source_key
+      LEFT JOIN boghrat_patient_source_ids m ON m.account_key=? AND m.boghrat_patient_id=t.source_id
+      LEFT JOIN boghrat_timeline_patients p ON p.record_id=m.record_id AND p.pid=m.pid
+      WHERE l.run_id=? ORDER BY l.page_no,l.row_no,t.ordinal",[$r['account_key'],$id])->fetchAll();
+   foreach($rows as &$row)$row['restart']=(bool)$row['restart'];unset($row);
+   $db->commit();response(['ok'=>true,'rows'=>$rows]);
+  }
   if($op==='source_id_history_retry'){
    if(!sourceIdLiveMode($id))throw new RuntimeException('source_id_live_required');
    // The actual target is an admitted immutable source ID, not a row number.
    // Return only its last verified page and known admitted row identities.
-   $target=q("SELECT t.ordinal,t.source_id,l.page_no,l.row_no
+   $target=q("SELECT t.ordinal,t.source_id,l.page_no,l.row_no,k.error_code
      FROM boghrat_source_id_live_targets l
      JOIN boghrat_source_id_targets t ON t.run_id=l.run_id AND t.ordinal=l.ordinal
      JOIN import_checkpoints k ON k.run_id=t.run_id AND k.source_key=t.source_key
-     WHERE l.run_id=? AND k.status='incomplete' AND k.error_code='readiness_timeout_history_tab'
+     WHERE l.run_id=? AND k.status='incomplete' AND k.error_code IN ('readiness_timeout_history_tab','timeline_download_unconfirmed')
      ORDER BY (COALESCE(k.error_detail,'') LIKE '%coordinated_restart%') DESC,t.ordinal LIMIT 1",[$id])->fetch();
    $rows=$target?q("SELECT l.row_no,t.source_id FROM boghrat_source_id_live_targets l
      JOIN boghrat_source_id_targets t ON t.run_id=l.run_id AND t.ordinal=l.ordinal
@@ -324,7 +352,7 @@ try{$in=json_decode(stream_get_contents(STDIN),true,32,JSON_THROW_ON_ERROR);$op=
    $max=(int)q('SELECT COALESCE(MAX(ordinal),0) FROM boghrat_source_id_targets WHERE run_id=?',[$id])->fetchColumn();
    $targets=[];
    $excluded=$in['parallel_excluded']??[];
-   if(!is_array($excluded)||!array_is_list($excluded)||count($excluded)>5||array_filter($excluded,fn($v)=>!sourceIdValid($v))){
+   if(!is_array($excluded)||!array_is_list($excluded)||count($excluded)>100000||array_filter($excluded,fn($v)=>!sourceIdValid($v))){
     $db->rollBack();response(['ok'=>false,'error'=>'parallel_claim_unconfirmed']);
    }
    foreach($ids as $row=>$sourceId){

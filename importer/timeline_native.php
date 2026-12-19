@@ -776,6 +776,14 @@ function timelineForms(array $fields,int $recordId,int $pid): void {
    $old=q('SELECT value_text FROM clinic_form_submission_values WHERE submission_id=? AND field_id=?',[$submission,$field])->fetchColumn();
    if ($old===false) q('INSERT INTO clinic_form_submission_values(submission_id,field_id,value_text) VALUES(?,?,?)',
       [$submission,$field,$item['field_value']]);
+   elseif ($name==='فرم پذیرش' && $item['field_value']!=='' && $old!==$item['field_value']) {
+    // Only enrich an existing imported field. Never overwrite an answer
+    // missing from the verified merged source.
+    $parts=explode(' | ',$item['field_value']);
+    timelineRequire(trim($old)==='' || !array_diff(explode(' | ',$old),$parts),'admission_form_review');
+    q('UPDATE clinic_form_submission_values SET value_text=? WHERE submission_id=? AND field_id=? AND value_text=?',
+      [$item['field_value'],$submission,$field,$old]);
+   }
    else timelineRequire($item['field_value']==='' || $old===$item['field_value'],'admission_form_review');
   }
  }

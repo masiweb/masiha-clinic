@@ -7,7 +7,7 @@ class HistoryGenerationRecovery(unittest.TestCase):
     def test_coordinated_restart_requires_clean_exit(self):
         self.assertEqual(pilot.generation_retry(['history_tab_restart'],'extract',True),'history_tab_restart')
         self.assertEqual(pilot.generation_retry(['readiness_timeout','history_tab_restart'],'extract',True),'history_tab_restart')
-        self.assertIsNone(pilot.generation_retry(['history_tab_restart','runtime_error'],'extract',True))
+        self.assertEqual(pilot.generation_retry(['history_tab_restart','runtime_error'],'extract',True),'history_tab_restart')
         self.assertIsNone(pilot.generation_retry(['history_tab_restart'],'extract',False))
         self.assertIsNone(pilot.generation_retry(['history_tab_restart'],'done',True))
 

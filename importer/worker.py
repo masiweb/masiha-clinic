@@ -1907,6 +1907,12 @@ _FORM_FIELDS_JS=r"""r=>{
 def _structured_form_data(form,deadline):
  return deadline.call(form.evaluate,_FORM_FIELDS_JS)
 
+def _admission(name):
+ return re.sub(r'[\s‌]+','',normalize_form_name(name))=='فرمپذیرش'
+
+def _admission_key(name):
+ return re.sub(r'[\s‌]+',' ',clean(name)).rstrip(' ؟?：:').strip()
+
 def _structured_form_fields(data,name,date=''):
  name=normalize_form_name(name)
  fields=[{'form_name':name,'field_name':'تاریخ ثبت فرم','field_value':date,'field_type':'date','is_meta':True}] if date else []
@@ -1915,11 +1921,11 @@ def _structured_form_fields(data,name,date=''):
   label=clean(row['label']).rstrip(':： ').strip()
   # Normalize punctuation the same way as the legacy text parser.
   label=re.sub(r'\s*؟$',' ؟',label)
-  if not label or len(label)>160 or label in seen or len(row['answer'])>2000:raise Stop('timeline_form_field_unconfirmed','blocked')
+  if not label or len(label)>160 or (label in seen and not _admission(name)) or len(row['answer'])>2000:raise Stop('timeline_form_field_unconfirmed','blocked')
   seen.add(label)
   fields.append({'form_name':name,'field_name':label,'field_value':normalize_form_answer(row['answer']),
      'field_type':'date' if 'تاریخ' in label else 'text','is_meta':False,'sort_order':order})
- return fields
+ return _merge_timeline_form_fields([],fields) if _admission(name) else fields
 
 def _read_profile_structured_form(content,label):
  # Use the same DOM extractor for admission forms inside the full profile.
@@ -1989,9 +1995,36 @@ def _read_timeline_form(ehr,item):
 
 def _merge_timeline_form_fields(existing,added):
  # Native storage supports one submission per source record/template.
- # Do not silently combine distinct dates or conflicting answers.
- out=list(existing)
+ # Keep distinct answers together. Unrelated templates keep their validation.
+ admission={}
+ for original in [*existing,*added]:
+  if not _admission(original['form_name']):
+   continue
+  item=dict(original,form_name='فرم پذیرش')
+  key=(bool(item.get('is_meta')),_admission_key(item['field_name']))
+  if not key[1]:raise Stop('admission_form_review','blocked')
+  value=item['field_value']
+  if len(value)>2000:raise Stop('admission_form_review','blocked')
+  if key[0]:
+   if key[1]!='تاریخ ثبت فرم' or not normalize_jalali_date(value):raise Stop('admission_form_review','blocked')
+   value=normalize_jalali_date(value)
+  else:
+   value=' | '.join(dict.fromkeys(v for v in map(normalize_form_answer,value.split(' | ')) if v))
+  if key not in admission:
+   item['field_value']=value
+   admission[key]=item
+  else:
+   prior=admission[key];old=prior['field_value']
+   if key[0]:prior['field_value']=max(old,value)
+   else:
+    combined=' | '.join(dict.fromkeys(v for v in (old.split(' | ')+value.split(' | ')) if v))
+    if len(combined)>2000:raise Stop('admission_form_review','blocked')
+    prior['field_value']=combined
+    if ' | ' in combined:prior['field_type']='text'
+ # Reapply the original strict merge for non-admission templates only.
+ out=[x for x in existing if not _admission(x['form_name'])]+list(admission.values())
  for item in added:
+  if _admission(item['form_name']):continue
   same=[x for x in out if x['form_name']==item['form_name'] and
         clean(x['field_name']).rstrip(':： ').strip()==clean(item['field_name']).rstrip(':： ').strip()]
   if len(same)>1:raise Stop('admission_form_review','blocked')
@@ -2093,20 +2126,26 @@ def _read_record_sections(root,page=None,*,scope='profile',status=None,report=No
     incomplete=True
     report(stage,status[stage])
   labels=list(dict.fromkeys(' '.join(label.split()) for label in candidates.all_inner_texts()))
+  tabs=[]
   for label in labels:
+   group=candidates.filter(has_text=re.compile(r'^\s*'+r'\s+'.join(map(re.escape,label.split()))+r'\s*$'))
+   count=group.count() if scope=='profile' and category=='forms' and _admission(label) else 1
+   tabs.extend((label,i,max(count,1)) for i in range(max(count,1)))
+  for label,occurrence,total in tabs:
    if re.search(r'افزودن|ایجاد|ویرایش|جدید|حذف|ارسال|ثبت فرم|new|add|edit|delete|send',label,re.I):continue
    stage=f'{scope}_{category}'
    if category=='forms' and not re.fullmatch(r'فرم(?:[\s‌]*ها)?',label):
     stage+='_'+hashlib.sha256(label.encode()).hexdigest()[:10]
+   if total>1:stage+='_'+str(occurrence+1)
    discovered.add(stage)
    if targets is not None and stage not in targets:continue
    matches=candidates.filter(has_text=re.compile(r'^\s*'+r'\s+'.join(map(re.escape,label.split()))+r'\s*$'))
-   control=matches.first
+   control=matches.nth(occurrence)
    require_running()
    report(stage,'started')
    deadline=Readiness(stage+'_tab')
    try:
-    if matches.count()!=1:raise Stop('section_control_ambiguous')
+    if matches.count()!=total:raise Stop('section_control_ambiguous')
     if page is not None and deadline.call(control.evaluate,"el=>el.matches('md-checkbox')"):
      label=deadline.call(control.locator('._md-label span').inner_text).strip()
      def count_ready():
@@ -2126,6 +2165,8 @@ def _read_record_sections(root,page=None,*,scope='profile',status=None,report=No
     # form inside mt-panel-body instead of a role=tabpanel.
     legacy_form=(scope=='profile' and category=='forms' and not target and
                  deadline.call(control.evaluate,"e=>!!e.closest('.tabBtnCont')"))
+    if total>1 and not legacy_form and not target and control.get_attribute('aria-selected') is None:
+     raise Stop('section_control_ambiguous')
     def legacy_selected():
      return control.count()==1 and control.evaluate(
        "e=>!!e.closest('.tabBtnCont.selected')",timeout=1000)
@@ -2135,7 +2176,15 @@ def _read_record_sections(root,page=None,*,scope='profile',status=None,report=No
      active=legacy_selected()
      content=root.locator('.mt-panel-body:visible')
     before=deadline.call(content.inner_text) if not active and content.count()==1 else None
-    if not active:deadline.call(control.click)
+    if not active:
+     deadline.call(control.click)
+     if total>1:
+      deadline.until(lambda:matches.count()==total and not _busy(root) and
+       (legacy_selected() if legacy_form else (content.count()==1 if target else control.get_attribute('aria-selected')=='true')))
+      # Same-title tabs can display identical answers. Wait for rendering
+      # and independently verify selection and structured fields.
+      control.page.wait_for_timeout(350)
+      before=None
     if not legacy_form and not target and content.count()!=1:
      # Filter checkboxes show existing timeline cards. Read the matching section
      # by its heading so other enabled filters cannot satisfy this section.
@@ -2145,7 +2194,13 @@ def _read_record_sections(root,page=None,*,scope='profile',status=None,report=No
     file_errors=[]
     def visit_page(root,position):
      if structured_forms is not None and category=='forms' and scope=='profile':
+      if total>1 and (matches.count()!=total or (legacy_form and not legacy_selected())):
+       raise Stop('section_control_ambiguous')
       fields=_read_profile_structured_form(root,label)
+      if total>1 and fields is None:
+       from parser import extract_form_fields
+       fields=extract_form_fields({label:root.inner_text()})
+       if not any(not f.get('is_meta') for f in fields):raise Stop('profile_form_structure_unconfirmed','blocked')
       if fields is not None:
        name=normalize_form_name(label)
        if name in structured_forms:
@@ -2178,7 +2233,15 @@ def _read_record_sections(root,page=None,*,scope='profile',status=None,report=No
      raise Stop('content_not_ready')
     else:
      destination=forms if category=='forms' else other
-     destination[label]=body
+     if category=='forms' and _admission(label):
+      if structured_forms is not None:
+       from parser import extract_form_fields
+       name=normalize_form_name(label)
+       meta=[x for x in extract_form_fields({label:body}) if x.get('is_meta')]
+       if name in structured_forms:
+        structured_forms[name]=_merge_timeline_form_fields(structured_forms[name],meta)
+      destination[label]='\n\n'.join(filter(None,[destination.get(label),body]))
+     else:destination[label]=body
      links.extend(section_links)
      outcome=_scan_result(file_errors) or 'complete'
    except BrowserTimeout as exc:
@@ -2282,7 +2345,7 @@ def _attachment_response(response,source_url):
  from email.message import Message
  for request in _redirect_chain(response.request):
   _attachment_url(request.url,source_url)
- if not response.ok or response.status==206:raise Stop('timeline_download_unconfirmed')
+ if not response.ok or response.status==206:raise Stop('timeline_download_unconfirmed',detail={'reason':'http_response_unconfirmed'})
  size=response.headers.get('content-length','')
  if size.isascii() and size.isdecimal() and int(size)>_ATTACHMENT_LIMIT:
   raise Stop('media_file_too_large','blocked')
@@ -2295,7 +2358,7 @@ def _attachment_response(response,source_url):
  if (response.headers.get('content-type','').split(';',1)[0].strip().lower()=='application/pdf'
      and re.search(rb"""<(?:iframe|embed)\b[^>]*type=['"]application/pdf['"][^>]*\binternalid=""",
                    data[:4096],re.I)):
-  if response.request.method!='GET':raise Stop('timeline_download_unconfirmed')
+  if response.request.method!='GET':raise Stop('timeline_download_unconfirmed',detail={'reason':'pdf_response_method_unconfirmed'})
   tab=response.request.frame.page
   encoded=_attachment_operation(tab.evaluate,r"""async ({url,max,timeout})=>{
    if(location.href.split('#')[0]!==url.split('#')[0])return null;
@@ -2556,9 +2619,9 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
   assert_source_clean(page,Readiness('attachment_source_guard'))
   control.click(timeout=min(5000,_ATTACHMENT_EVENT_MS),no_wait_after=True)
   def completed():
-   if capture_errors:raise Stop(capture_errors[0],'blocked')
+   if capture_errors:raise Stop(capture_errors[0],'blocked',detail={'reason':'navigation_capture_unconfirmed'} if capture_errors[0]=='timeline_download_unconfirmed' else None)
    if unexpected_dialog or len(downloads)>1 or len(popups)>1 or len(captured)>1:
-    raise Stop('timeline_download_unconfirmed','blocked')
+    raise Stop('timeline_download_unconfirmed','blocked',detail={'reason':'unexpected_download_dialog' if unexpected_dialog else 'multiple_download_signals'})
    if captured:return None,None
    if downloads:return downloads[0],None
    for response in responses:
@@ -2569,7 +2632,7 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
       return None,response
    return None
   while not (outcome:=completed()):
-   if time.monotonic()>=until:raise Stop('timeline_download_unconfirmed')
+   if time.monotonic()>=until:raise Stop('timeline_download_unconfirmed',detail={'reason':'download_event_timeout'})
    page.wait_for_timeout(40)
   waiting=False
   download,response=outcome
@@ -2591,10 +2654,10 @@ def _timeline_file(page,control,date,code,source_url,directory,appointment_date=
   else:
    data,name=_attachment_response(response,source_url)
   if unexpected_dialog or len(downloads)>1 or len(popups)>1 or len(captured)>1:
-   raise Stop('timeline_download_unconfirmed','blocked')
+   raise Stop('timeline_download_unconfirmed','blocked',detail={'reason':'unexpected_download_dialog' if unexpected_dialog else 'multiple_download_signals'})
  except (BrowserError,TimeoutError,OSError) as exc:
   if browser_fault_kind(exc) in ('transport','target_closed'):raise
-  raise Stop('timeline_download_unconfirmed') from exc
+  raise Stop('timeline_download_unconfirmed',detail={'reason':'download_operation_timeout' if isinstance(exc,TimeoutError) else 'download_operation_error'}) from exc
  finally:
   page.unroute('**/*',capture_route)
   _SOURCE_DIALOGS[page]=None
@@ -2767,8 +2830,8 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
     if navigated:raise FormNavigated
    return []
 
-  structured_forms={}
   while True:
+   structured_forms={}
    seen_form_pages=set()
    try:
     forms,_,_,incomplete=_read_record_sections(p,scope='profile',status={},report=report,download=download_form,categories={'forms'},structured_forms=structured_forms)
@@ -2783,6 +2846,7 @@ def import_record(page,c,storage,number,index,cells,revisit,review=None,proof=No
    record['form_fields']=[x for x in record['form_fields'] if x.get('is_meta') or x['form_name'] not in structured_forms]
    for fields in structured_forms.values():
     record['form_fields']=_merge_timeline_form_fields(record['form_fields'],fields)
+  record['form_fields']=_merge_timeline_form_fields(record['form_fields'],[])
   summary=record['history_summary']
   if not summary['events'] and not summary['financial_lines'] and not _EMPTY_SECTION.search(history):
    raise Stop('content_not_ready')

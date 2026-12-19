@@ -2,10 +2,10 @@
 Description=Check for requested Masiha imports
 
 [Timer]
-OnBootSec=10
-OnUnitInactiveSec=10
+OnBootSec=5
+OnUnitInactiveSec=5
 Unit=masiha-importer.service
-AccuracySec=1
+AccuracySec=100ms
 
 [Install]
 WantedBy=timers.target
