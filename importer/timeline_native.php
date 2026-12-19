@@ -130,13 +130,14 @@ function timelineAppointmentStatus(string $label):string{
  $label=trim($label);$normalized=preg_replace('/[\s\x{200C}\x{200D}]+/u',' ',str_replace(['ي','ك'],['ی','ک'],$label));
  $standard=match($normalized){
   'ویزیت شده'=>'done','غایب در مطب'=>'absent','کنسل شده','لغو شده'=>'cancelled',
-  'رزرو شده','در انتظار'=>'scheduled',default=>''
+  'رزرو شده'=>'scheduled',default=>''
  };
  if($standard!=='')return $standard;
  if($label==='')return '';
  // Only a short explicit status label is admissible. Missing status is never
  // guessed from payment, date, notes or presence of an appointment.
- timelineRequire(mb_strlen($label)<=80 && preg_match('/^[\p{L}\p{M}\p{Zs}\x{200C}\x{200D}\-]+$/uD',$label)===1,'appointment_status_unconfirmed');
+ timelineRequire(mb_strlen($label)<=80 && preg_match('/\p{L}/u',$label)===1 &&
+  preg_match('/^[\p{L}\p{M}\p{N}\p{Zs}\x{200C}\x{200D}()،,.\-–—_\/]+$/uD',$label)===1,'appointment_status_unconfirmed');
  $code='bg_'.substr(hash('sha256',$normalized),0,16);$key='boghrat_appt_status_'.$code;
  q('INSERT IGNORE INTO settings(`key`,value) VALUES(?,?)',[$key,$label]);
  $stored=setting($key,'');
@@ -269,8 +270,29 @@ function timelineSession(array $event,int $recordId,int $pid,array $run,string $
    timelineAppointmentRequire((int)$session['therapist_id']===timelinePractitioner($practitioner,$bootstrap,$role),
     'appointment_field_mismatch',$event,['field'=>'practitioner'],'appointment_evidence_conflict');
   timelineAppointmentRequire(substr($session['starts_at'],0,10)===$date,'mapped_date_mismatch',$event,['previous_date'=>substr($session['starts_at'],0,10)]);
-  timelineAppointmentRequire(!$status || $session['status']===$status,'appointment_field_mismatch',$event,['field'=>'status']);
   if (!empty($event['time'])) timelineRequire(substr($session['starts_at'],11)===timelineTime($event['time']),'appointment_evidence_conflict');
+  if ($status!=='' && $session['status']!==$status) {
+   // A mutable status is not appointment identity. Only replay a verified
+   // source mapping. Preserve locally managed visits and their event history.
+   $workflow=q('SELECT state,version FROM visit_workflows WHERE session_id=? FOR UPDATE',[$existing])->fetch();
+   timelineAppointmentRequire($map && empty($session['turn_updated_at']) &&
+    ($session['turn_state']??'none')==='none' && (!$workflow || !q("SELECT 1 FROM visit_events WHERE session_id=? AND event_type NOT IN ('legacy_snapshot','source_status_sync') LIMIT 1",[$existing])->fetchColumn()),
+    'local_status_review',$event,['field'=>'status'],'appointment_evidence_conflict');
+   $previous=$session['status'];
+   q('UPDATE physio_sessions SET status=? WHERE id=? AND status=?',[$status,$existing,$previous]);
+   $session['status']=$status;
+   if ($workflow) {
+    $next=match($status){'done'=>'visited',default=>$status};
+    if ($next!==$workflow['state']) {
+     q('UPDATE visit_workflows SET state=?,version=version+1,updated_at=NOW() WHERE session_id=?',[$next,$existing]);
+     q("INSERT INTO visit_events(session_id,version,event_type,from_state,to_state,actor_id,source,details)
+        VALUES(?,?,?,?,?,0,'boghrat',?)",[$existing,(int)$workflow['version']+1,'source_status_sync',$workflow['state'],$next,
+        json_encode(['timestamps_known'=>false],JSON_THROW_ON_ERROR)]);
+    }
+   }
+   q("INSERT INTO import_events(run_id,code,page_no,row_no,error_detail) VALUES(?,'appointment_status_synced',?,?,?)",
+    [$run['id'],$run['page_no']??0,$run['row_no']??0,json_encode(['from'=>$previous,'to'=>$status],JSON_THROW_ON_ERROR)]);
+  }
   if ($session['ends_at']===null && ($end=timelineAppointmentEnd($event,$session['starts_at']))!==null) {
    q('UPDATE physio_sessions SET ends_at=? WHERE id=? AND ends_at IS NULL',[$end,$existing]);
    $session['ends_at']=$end;
